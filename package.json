@@ -1,0 +1,30 @@
+{
+  "name": "winter-snow-pet",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shader-based snow desktop pet (Tauri v2 + Rust native input hooks + Three.js WebGL)",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "version:bump": "node scripts/bump-version.mjs",
+    "updater:repo": "node scripts/set-updater-endpoint.mjs",
+    "publish:gitee": "node scripts/publish-gitee-update.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.7",
+    "@types/three": "^0.187.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
+  }
+}

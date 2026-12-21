@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WinterSnow</title>
+  </head>
+  <body>
+    <canvas id="gl"></canvas>
+    <canvas id="fx"></canvas>
+    <div id="uc-card" class="uc-card hidden" role="dialog" aria-modal="true" aria-labelledby="uc-title">
+      <button id="uc-close" class="uc-close" type="button" aria-label="关闭">&times;</button>
+      <div class="uc-head">
+        <div class="uc-badge" aria-hidden="true">&#10052;</div>
+        <div class="uc-heading">
+          <div class="uc-kicker" id="uc-kicker">软件更新</div>
+          <div class="uc-title" id="uc-title">检查更新</div>
+          <div class="uc-sub" id="uc-sub"></div>
+        </div>
+      </div>
+      <div class="uc-source" id="uc-source" role="radiogroup" aria-label="更新源">
+        <button class="uc-source-btn active" type="button" role="radio" aria-checked="true" data-source="gitee">
+          Gitee<span>国内推荐</span>
+        </button>
+        <button class="uc-source-btn" type="button" role="radio" aria-checked="false" data-source="github">
+          GitHub<span>海外备用</span>
+        </button>
+      </div>
+      <div class="uc-notes" id="uc-notes" hidden></div>
+      <div class="uc-progress" id="uc-progress" hidden>
+        <div class="uc-bar" id="uc-bar"><div class="uc-bar-fill" id="uc-bar-fill"></div></div>
+        <div class="uc-progress-text" id="uc-progress-text">准备下载…</div>
+      </div>
+      <div class="uc-actions" id="uc-actions">
+        <button id="uc-secondary" class="uc-btn uc-ghost" type="button">稍后</button>
+        <button id="uc-primary" class="uc-btn uc-primary" type="button">立即更新</button>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    env:
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Configure updater endpoints
+        env:
+          GITEE_REPO: wen-zhu-L/winter-snow
+          GITHUB_REPO: ${{ github.repository }}
+        run: node scripts/set-updater-endpoint.mjs
+
+      - name: Build and publish GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "WinterSnow v__VERSION__"
+          releaseBody: |
+            Windows 10/11：下载 x64-setup.exe 安装即可。
+
+            已安装用户：启动 WinterSnow 后会自动检查新版本；也可以在托盘图标右键菜单点击「检查更新」，按提示一键下载、安装并重启。
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
+          args: --bundles nsis
+
+      - name: Publish Gitee update files
+        if: env.GITEE_TOKEN != ''
+        env:
+          GITEE_REPO: wen-zhu-L/winter-snow
+          RELEASE_NOTES: WinterSnow ${{ github.ref_name }}
+        run: node scripts/publish-gitee-update.mjs
+
+      - name: Gitee update skipped
+        if: env.GITEE_TOKEN == ''
+        shell: pwsh
+        run: Write-Host "::warning::未配置 GITEE_TOKEN，本次只发布了 GitHub Release，Gitee 自动更新文件未更新。"
