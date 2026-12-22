@@ -19,6 +19,8 @@ export interface Snapshot {
   scale: number;
   /** a (non-overlay) window covers the whole monitor: snow only lives on the desktop, hide everything */
   fullscreen?: boolean;
+  /** Alt+Tab / Task View switcher is currently open over the desktop */
+  switching?: boolean;
   /** rects of all visible front windows / popups / menus: snow & props never draw over them */
   occluders?: WinInfo[];
 }

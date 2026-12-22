@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import type { World, Pile } from "../core/world";
+import type { World, Pile, ScreenRect } from "../core/world";
 import { pileCorner } from "../core/world";
 import { MAX_OCCLUDERS } from "../core/config";
 import { getLightString } from "../core/lights";
@@ -13,12 +13,19 @@ const MAX_BULBS = 512;
 /** GLSL fragment check: discard pixels inside any visible front window rect (world / screen px). */
 const OCC_FRAG = /* glsl */ `
 uniform vec4 uOcc[${MAX_OCCLUDERS}];
+uniform float uOccR[${MAX_OCCLUDERS}];
 uniform int uOccN;
 bool occluded(vec2 p) {
   for (int i = 0; i < ${MAX_OCCLUDERS}; i++) {
     if (i >= uOccN) break;
     vec4 r = uOcc[i];
-    if (p.x > r.x && p.x < r.z && p.y > r.y && p.y < r.w) return true;
+    if (p.x <= r.x || p.x >= r.z || p.y <= r.y || p.y >= r.w) continue;
+    float lim = 0.5 * min(r.z - r.x, r.w - r.y);
+    float rad = min(uOccR[i], lim);
+    if (rad <= 0.5) return true;
+    vec2 q = vec2(clamp(p.x, r.x + rad, r.z - rad), clamp(p.y, r.y + rad, r.w - rad));
+    vec2 d = p - q;
+    if (dot(d, d) <= rad * rad) return true;
   }
   return false;
 }
@@ -135,10 +142,12 @@ void main() {
 const PILE_FRAG = /* glsl */ `
 varying vec2 vP;
 varying float vT;
+${OCC_FRAG}
 float hash21(vec2 p) {
   return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
 }
 void main() {
+  if (occluded(vP)) discard;
   float grain = hash21(floor(vP / 1.6)) * 0.55 + hash21(floor(vP / 3.6) + 17.0) * 0.45;
   float topness = clamp(vT, 0.0, 1.0);
   vec3 col = mix(vec3(0.74, 0.83, 0.96), vec3(0.985, 0.992, 1.0), clamp(topness * 0.92 + grain * 0.18 - 0.06, 0.0, 1.0));
@@ -154,15 +163,20 @@ void main() {
 const SHADOW_VERT = /* glsl */ `
 attribute float aS;
 varying float vS;
+varying vec2 vP;
 void main() {
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position.xy, 0.0, 1.0);
+  vP = position.xy;
   vS = aS;
 }
 `;
 
 const SHADOW_FRAG = /* glsl */ `
 varying float vS;
+varying vec2 vP;
+${OCC_FRAG}
 void main() {
+  if (occluded(vP)) discard;
   float a = vS * 0.72;
   vec3 col = vec3(0.55, 0.65, 0.84);
   gl_FragColor = vec4(col * a, a);
@@ -244,14 +258,12 @@ attribute float iBright;
 varying vec2 vUv;
 varying vec3 vColor;
 varying float vBright;
-varying vec2 vWp;
 void main() {
   vec2 p = iCenter + position.xy * 2.0 * iSize;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 0.0, 1.0);
   vUv = position.xy * 2.0;
   vColor = iColor;
   vBright = iBright;
-  vWp = p;
 }
 `;
 
@@ -259,11 +271,8 @@ const BULB_FRAG = /* glsl */ `
 varying vec2 vUv;
 varying vec3 vColor;
 varying float vBright;
-varying vec2 vWp;
-${OCC_FRAG}
 void main() {
   if (vBright <= 0.001) discard;
-  if (occluded(vWp)) discard;
   float d = length(vUv);
   if (d > 1.0) discard;
   float edge = 1.0 - smoothstep(0.9, 1.0, d);
@@ -286,11 +295,28 @@ class PileView {
   private shadowGeo!: THREE.BufferGeometry;
   private crestMat: THREE.ShaderMaterial;
   private shadowMat: THREE.ShaderMaterial;
+  private occVec: THREE.Vector4[] = [];
+  private occRad: number[] = [];
+  private occUniforms: {
+    uOcc: { value: THREE.Vector4[] };
+    uOccR: { value: number[] };
+    uOccN: { value: number };
+  };
 
   constructor() {
+    for (let i = 0; i < MAX_OCCLUDERS; i++) {
+      this.occVec.push(new THREE.Vector4(0, 0, 0, 0));
+      this.occRad.push(0);
+    }
+    this.occUniforms = {
+      uOcc: { value: this.occVec },
+      uOccR: { value: this.occRad },
+      uOccN: { value: 0 },
+    };
     this.crestMat = new THREE.ShaderMaterial({
       vertexShader: PILE_VERT,
       fragmentShader: PILE_FRAG,
+      uniforms: this.occUniforms,
       side: THREE.DoubleSide,
       // transparent so the pile takes part in renderOrder sorting and the far flake layer can sit behind it
       transparent: true,
@@ -300,6 +326,7 @@ class PileView {
     this.shadowMat = new THREE.ShaderMaterial({
       vertexShader: SHADOW_VERT,
       fragmentShader: SHADOW_FRAG,
+      uniforms: this.occUniforms,
       side: THREE.DoubleSide,
       ...premulBlend,
     });
@@ -338,8 +365,19 @@ class PileView {
     this.shadow.geometry = sg;
   }
 
-  update(p: Pile): void {
+  update(p: Pile, frontOccluders?: ScreenRect[]): void {
     if (p.cols !== this.cols) this.rebuild(p.cols);
+
+    // exact per-fragment clipping against every window/dialog/popup in front of this pile
+    const occ = frontOccluders ?? p.frontOccluders ?? [];
+    const n = Math.min(occ.length, MAX_OCCLUDERS);
+    for (let i = 0; i < n; i++) {
+      const r = occ[i];
+      this.occVec[i].set(r.l, r.t, r.r, r.b);
+      this.occRad[i] = r.rad ?? 0;
+    }
+    this.occUniforms.uOccN.value = n;
+
     const pc = this.crestGeo.getAttribute("position") as THREE.BufferAttribute;
     const tc = this.crestGeo.getAttribute("aT") as THREE.BufferAttribute;
     const ps = this.shadowGeo.getAttribute("position") as THREE.BufferAttribute;
@@ -348,7 +386,6 @@ class PileView {
     const ta = tc.array as Float32Array;
     const sa = ps.array as Float32Array;
     const as = ss.array as Float32Array;
-    const occl = p.occl;
     for (let i = 0; i < p.cols; i++) {
       const x = p.x0 + i * p.colW;
       // snow follows the window's rounded top corners: ledge drops along the curve and snow tapers away
@@ -356,45 +393,16 @@ class PileView {
       const baseY = p.topY + corner.drop;
       const hEff = p.h[i] * corner.fade;
       const crestY = baseY - hEff;
-      const cover = occl ? occl[i] : Infinity;
       const v = i * 2;
 
-      if (p.isGround && p.occlBot) {
-        // taskbar snow exists on the desktop only: every window / popup in front hides the part of
-        // the snow strip above its bottom edge (so snow never draws over an app window's lower area)
-        const bot = p.occlBot[i];
-        const solid = bot < baseY - 0.01 && hEff > 0.02;
-        const topG = Math.max(crestY, bot);
-        pa[v * 3] = x;
-        pa[v * 3 + 1] = solid ? topG : baseY;
-        pa[v * 3 + 2] = 0;
-        ta[v] = solid ? 1 : 0;
-        pa[(v + 1) * 3] = x;
-        pa[(v + 1) * 3 + 1] = baseY;
-        pa[(v + 1) * 3 + 2] = 0;
-        ta[v + 1] = 0;
-
-        sa[v * 3] = x;
-        sa[v * 3 + 1] = baseY + 0.15;
-        sa[v * 3 + 2] = 0;
-        sa[(v + 1) * 3] = x;
-        sa[(v + 1) * 3 + 1] = baseY + 2.3;
-        sa[(v + 1) * 3 + 2] = 0;
-        const showG = solid ? Math.max(0, Math.min(1, (hEff - 0.15) / 1.4)) : 0;
-        as[v] = showG;
-        as[v + 1] = showG;
-        continue;
-      }
-
-      // crest strip: everything below the front windows' cover line is hidden
-      const baseClip = Math.min(baseY, cover);
-      const yb = crestY >= baseClip - 0.01 ? crestY : baseClip;
+      // full snow strip; the shader discards fragments covered by front windows/dialogs/popups
+      // (exact rect / rounded-corner edges, no per-column stepping or triangular cut-offs)
       pa[v * 3] = x;
       pa[v * 3 + 1] = crestY;
       pa[v * 3 + 2] = 0;
       ta[v] = 1;
       pa[(v + 1) * 3] = x;
-      pa[(v + 1) * 3 + 1] = yb;
+      pa[(v + 1) * 3 + 1] = baseY;
       pa[(v + 1) * 3 + 2] = 0;
       ta[v + 1] = 0;
 
@@ -404,8 +412,7 @@ class PileView {
       sa[(v + 1) * 3] = x;
       sa[(v + 1) * 3 + 1] = baseY + 2.3;
       sa[(v + 1) * 3 + 2] = 0;
-      const shadowVis = cover > baseY + 0.4 ? 1 : 0;
-      const show = Math.max(0, Math.min(1, (hEff - 0.15) / 1.4)) * shadowVis;
+      const show = Math.max(0, Math.min(1, (hEff - 0.15) / 1.4));
       as[v] = show;
       as[v + 1] = show;
     }
@@ -438,6 +445,7 @@ export class GlRenderer {
   private ballMat: THREE.ShaderMaterial;
   private bulbMat: THREE.ShaderMaterial;
   private occVec: THREE.Vector4[] = [];
+  private occRad: number[] = [];
   private burstGeo: THREE.InstancedBufferGeometry;
 
   private pileViews = new Map<string, PileView>();
@@ -459,8 +467,15 @@ export class GlRenderer {
     this.renderer.autoClear = true;
     this.camera = new THREE.OrthographicCamera(0, 1, 0, 1, -10, 10);
 
-    for (let i = 0; i < MAX_OCCLUDERS; i++) this.occVec.push(new THREE.Vector4(0, 0, 0, 0));
-    const occUniforms = { uOcc: { value: this.occVec }, uOccN: { value: 0 } };
+    for (let i = 0; i < MAX_OCCLUDERS; i++) {
+      this.occVec.push(new THREE.Vector4(0, 0, 0, 0));
+      this.occRad.push(0);
+    }
+    const occUniforms = {
+      uOcc: { value: this.occVec },
+      uOccR: { value: this.occRad },
+      uOccN: { value: 0 },
+    };
     this.flakeMat = new THREE.ShaderMaterial({
       vertexShader: FLAKE_VERT,
       fragmentShader: FLAKE_FRAG,
@@ -492,7 +507,7 @@ export class GlRenderer {
     this.ballMat = new THREE.ShaderMaterial({
       vertexShader: BALL_VERT,
       fragmentShader: BALL_FRAG,
-      uniforms: { uOcc: { value: this.occVec }, uOccN: { value: 0 } },
+      uniforms: occUniforms,
       // world-space quads wind clockwise on screen because the camera y axis points down
       side: THREE.DoubleSide,
       ...premulBlend,
@@ -506,7 +521,6 @@ export class GlRenderer {
     this.bulbMat = new THREE.ShaderMaterial({
       vertexShader: BULB_VERT,
       fragmentShader: BULB_FRAG,
-      uniforms: { uOcc: { value: this.occVec }, uOccN: { value: 0 } },
       side: THREE.DoubleSide,
       ...additiveBlend,
     });
@@ -552,10 +566,12 @@ export class GlRenderer {
     // ---- front windows / popups: flakes, powder bursts and snowballs are clipped out of them
     const occ = world.occluders;
     const nOcc = Math.min(occ.length, MAX_OCCLUDERS);
-    for (let i = 0; i < nOcc; i++) this.occVec[i].set(occ[i].l, occ[i].t, occ[i].r, occ[i].b);
+    for (let i = 0; i < nOcc; i++) {
+      this.occVec[i].set(occ[i].l, occ[i].t, occ[i].r, occ[i].b);
+      this.occRad[i] = occ[i].rad ?? 0;
+    }
     this.flakeMat.uniforms.uOccN.value = nOcc;
     this.ballMat.uniforms.uOccN.value = nOcc;
-    this.bulbMat.uniforms.uOccN.value = nOcc;
 
     // ---- flakes (back = far layer, front = mid + near)
     const backAttrs = [instAttr(this.flakeGeoBack, "iPos"), instAttr(this.flakeGeoBack, "iSize"), instAttr(this.flakeGeoBack, "iAlpha"), instAttr(this.flakeGeoBack, "iVel"), instAttr(this.flakeGeoBack, "iParam")];
@@ -599,7 +615,7 @@ export class GlRenderer {
         this.scene.add(v.shadow);
         this.scene.add(v.crest);
       }
-      v.update(p);
+      v.update(p, p.frontOccluders);
       // front-most pile drawn last (on top); keep z below 0.9 so piles always stay between
       // the far flake layer (1) and the mid/near flake layer (4)
       const z = Math.min(0.9, (total - 1 - i) * 0.01);

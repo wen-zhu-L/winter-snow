@@ -1,4 +1,4 @@
-import { pileCoveredFraction, type Pile } from "./world";
+import type { Pile } from "./world";
 
 export interface Bulb {
   x: number;
@@ -25,17 +25,15 @@ export const LIGHT_PALETTE: [number, number, number][] = [
 ];
 
 /**
- * One string of fairy lights hangs from the flat top edge of every window pile while lights are on.
- * A string is either shown in full or (only when its window is almost completely hidden behind a
- * window in front) not shown at all — never chopped into pieces, so bulbs can't "go missing".
+ * One string of fairy lights hangs in front of the flat top edge of every window pile while lights
+ * are on. If ANY part of the string (wire or bulb glow) would fall under a window/dialog/popup in
+ * front of its own window, the whole string is hidden — never chopped into pieces, and never
+ * hidden by its own window.
  */
 export function getLightString(p: Pile, time: number): LightString | null {
   if (p.lightsAt < 0 || p.isGround || p.w < 90) return null;
   const dt = time - p.lightsAt;
   if (dt < 0) return null;
-  // window pushed behind another window: hide the whole string instead of leaving a stale strip
-  if (pileCoveredFraction(p) > 0.55) return null;
-
   const seed = p.seed;
   // keep the wire and bulbs clear of the window's rounded top corners
   const rad = Math.max(0, p.rad || 0);
@@ -43,6 +41,19 @@ export function getLightString(p: Pile, time: number): LightString | null {
   const bx = p.x0 + p.w - rad - 4;
   if (bx - ax < 20) return null;
   const top = p.topY;
+  // If ANY part of the string band (including its bulb glow) would be covered by a window, dialog
+  // or popup in front of this window, hide the whole string. The string hangs in front of its own
+  // window top, so it must never be chopped or hidden by its own window.
+  const front = p.frontOccluders;
+  if (front && front.length) {
+    const bl = ax - 24;
+    const br = bx + 24;
+    const bt = top - 4;
+    const bb = top + 48;
+    for (const r of front) {
+      if (br > r.l && bl < r.r && bb > r.t && bt < r.b) return null;
+    }
+  }
   const sag = Math.max(7, Math.min(15, p.w * 0.022));
   // damped swinging right after the string is hung, plus a slow ambient sway
   const damp = Math.exp(-dt * 1.5);

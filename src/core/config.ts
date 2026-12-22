@@ -34,15 +34,15 @@ export const Cfg = {
   grabPad: 3,
   pollMs: 33,
   /** a ball shatters when it hits the snow at least this fast (px/s) — i.e. the throw / drop force */
-  splatSpeed: 1150,
+  splatSpeed: 900,
   /** throw strength: release velocity = cursor flick velocity (measured over throwWindowMs) * throwK * sizeFactor */
-  throwK: 0.95,
+  throwK: 1.1,
   throwWindowMs: 90,
   /** radius at which a snowball is thrown with full strength; heavier balls get speed / (ref/r)^throwMass */
   throwRefR: 18,
   throwMass: 0.55,
   /** light balls may fly at most this fast (px/s) */
-  throwMaxSpeed: 1500,
+  throwMaxSpeed: 1750,
   /** extra size factor limits: tiny balls slightly boosted, huge balls heavy */
   throwMinFactor: 0.3,
   throwMaxFactor: 1.1,
@@ -50,6 +50,18 @@ export const Cfg = {
   stickSpeed: 360,
   /** a free ball flying faster than this smashes a stack apart */
   smashSpeed: 420,
+  /** slingshot: max draw distance, launch strength at zero / full draw (px/s) */
+  slingMaxPull: 108,
+  slingMinPull: 12,
+  slingBaseSpeed: 260,
+  slingPowerSpeed: 1500,
+  /** uprooted-trunk baseball swing: duration, launch speed and upward lift of a hit snowball */
+  batSwingDur: 0.26,
+  batHitPower: 1200,
+  batHitLift: 0.36,
+  batMass: 0.35,
+  batMinFactor: 0.55,
+  batMaxFactor: 1.25,
 } as const;
 
 export const Layers: LayerDef[] = [

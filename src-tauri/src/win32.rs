@@ -389,7 +389,57 @@ fn occluder_shell_class(name: &str) -> bool {
             | "ForegroundStaging"
             | "SysShadow"
             | "tooltips_class32"
+            // Alt+Tab / Task View backdrop: a transient full-screen shell surface, not an app window
+            | "MultitaskingViewFrame"
     )
+}
+
+struct SwitcherProbe {
+    sw: i32,
+    sh: i32,
+    found: bool,
+}
+
+unsafe extern "system" fn enum_switcher_proc(hwnd: HWND, lparam: isize) -> BOOL {
+    let probe = &mut *(lparam as *mut SwitcherProbe);
+    if probe.found || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return 1;
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(hwnd, cls.as_mut_ptr(), 64);
+    if n <= 0 {
+        return 1;
+    }
+    let name = String::from_utf16_lossy(&cls[..n as usize]);
+    // Win10/11 Alt+Tab & Task View host; some Win11 builds host the same switcher in a large
+    // XamlExplorerHostIslandWindow. Small XAML islands (tray flyouts / toasts) are not the switcher.
+    if name != "MultitaskingViewFrame" && name != "XamlExplorerHostIslandWindow" {
+        return 1;
+    }
+    let Some(r) = window_rect(hwnd) else {
+        return 1;
+    };
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    // only the large full-desktop switcher overlay counts, not small system flyouts
+    if w >= probe.sw * 3 / 4 && h >= probe.sh * 3 / 5 {
+        probe.found = true;
+        return 0;
+    }
+    1
+}
+
+/// True while the Alt+Tab / Task View window switcher is showing over the desktop.
+pub fn switching_overlay(screen_w: i32, screen_h: i32) -> bool {
+    let mut probe = SwitcherProbe {
+        sw: screen_w,
+        sh: screen_h,
+        found: false,
+    };
+    unsafe {
+        EnumWindows(enum_switcher_proc, &mut probe as *mut SwitcherProbe as isize);
+    }
+    probe.found
 }
 
 /// Any visible window that sits in front of the desktop: app windows, dialogs, tool palettes,
@@ -459,7 +509,7 @@ unsafe extern "system" fn enum_occluder_proc(hwnd: HWND, lparam: isize) -> BOOL 
                     top: r.top,
                     right: r.right,
                     bottom: r.bottom,
-                    rad: 0.0,
+                    rad: corner_radius(hwnd),
                 });
             }
         }
@@ -486,10 +536,12 @@ pub fn list_occluders(screen_w: i32, screen_h: i32, skip: HWND) -> Vec<WinRect> 
 pub fn show_guide() {
     let text = "左键按住雪面或雪球左右拖：滚雪球（小球拖到大球上会粘成雪人）\r\n\
 左键拖起雪球松手可抛，甩太猛落地会碎\r\n\
-右下角取煤炭 / 树枝 / 胡萝卜 / 围巾，放到任意雪球上；再点一下可摘下\r\n\
+右下角取煤炭 / 围巾 / 种着的胡萝卜，从无叶树上扯树枝；放到任意雪球上，再点一下可摘下\r\n\
+无叶树的树枝扯完后，点树干可连根拔起，拔出的树干两头都能插到雪球上；拿着树干在雪球上方点右键可当球棒击飞雪球\r\n\
+圣诞树可拖动，松手吸附底部；弹弓可拖到屏幕任意位置，把雪球拖上弹弓，按住向后拉再松手即可发射\r\n\
 拿着道具时：+ / - 缩放，滚轮旋转；右键已放好的道具可删除\r\n\
 雪被掏空时道具会落到地上，新雪会把地上的道具和材料堆埋起来\r\n\
-托盘「道具」菜单可补充；下雪和雪球只出现在桌面，不遮挡窗口";
+托盘「道具」菜单可补充材料、生成无叶树、圣诞树和弹弓；下雪和雪球只出现在桌面，不遮挡窗口";
     let caption = wide("WinterSnow · 玩法说明");
     let body = wide(text);
     unsafe {

@@ -50,6 +50,8 @@ struct Snapshot {
     height: f64,
     scale: f64,
     fullscreen: bool,
+    /// Alt+Tab / Task View switcher is open: pause snapshot updates and hide the overlay briefly
+    switching: bool,
 }
 
 #[derive(Serialize)]
@@ -149,6 +151,7 @@ fn windows_snapshot(window: WebviewWindow) -> Snapshot {
         .collect();
 
     let (taskbar, top) = win32::taskbar_top(sw, sh);
+    let switching = win32::switching_overlay(sw, sh);
     Snapshot {
         windows,
         occluders,
@@ -158,6 +161,7 @@ fn windows_snapshot(window: WebviewWindow) -> Snapshot {
         height: sh as f64 / scale,
         scale,
         fullscreen,
+        switching,
     }
 }
 
@@ -335,10 +339,18 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let heavy = CheckMenuItem::with_id(app, "heavy", "大雪 · 500 片", true, false, None::<&str>)?;
     let amount = Submenu::with_id_and_items(app, "amount", "雪量", true, &[&light, &medium, &heavy])?;
     let p_coal = MenuItem::with_id(app, "prop:coal", "补充煤炭 +8", true, None::<&str>)?;
-    let p_twig = MenuItem::with_id(app, "prop:twig", "补充树枝 +2", true, None::<&str>)?;
+    let p_twig = MenuItem::with_id(app, "prop:twig", "生成无叶树 +1", true, None::<&str>)?;
     let p_carrot = MenuItem::with_id(app, "prop:carrot", "补充胡萝卜 +1", true, None::<&str>)?;
     let p_scarf = MenuItem::with_id(app, "prop:scarf", "补充围巾 +1", true, None::<&str>)?;
-    let props = Submenu::with_id_and_items(app, "props", "道具", true, &[&p_coal, &p_twig, &p_carrot, &p_scarf])?;
+    let p_xmas = MenuItem::with_id(app, "prop:christmas", "生成圣诞树 +1", true, None::<&str>)?;
+    let p_sling = MenuItem::with_id(app, "prop:slingshot", "生成弹弓 +1", true, None::<&str>)?;
+    let props = Submenu::with_id_and_items(
+        app,
+        "props",
+        "道具",
+        true,
+        &[&p_coal, &p_twig, &p_carrot, &p_scarf, &p_xmas, &p_sling],
+    )?;
     let guide = MenuItem::with_id(app, "guide", "玩法说明", true, None::<&str>)?;
     let update = MenuItem::with_id(app, "update", "检查更新", true, None::<&str>)?;
     let clear = MenuItem::with_id(app, "clear", "清雪 / 吹走雪球", true, None::<&str>)?;
@@ -370,7 +382,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     app.exit(0);
                 }
                 "pause" | "lights" | "light" | "medium" | "heavy" | "clear" | "guide" | "update" | "prop:coal"
-                | "prop:twig" | "prop:carrot" | "prop:scarf" => {
+                | "prop:twig" | "prop:carrot" | "prop:scarf" | "prop:christmas" | "prop:slingshot" => {
                     let _ = app.emit("tray", id);
                 }
                 _ => {}

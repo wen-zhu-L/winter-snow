@@ -39,12 +39,19 @@ world.setAmount(amount);
 // ---------------------------------------------------------------- windows poll
 let pollAcc = 0;
 let pollBusy = false;
-/** a fullscreen non-overlay window is up: snow only lives on the desktop, hide everything */
+/** a fullscreen non-overlay window is up: desktop snow is clipped away by its occluder, only its own top light string stays visible */
 let hiddenByFullscreen = false;
+/** Alt+Tab / Task View switcher is open: hide the overlay briefly and keep the last good desktop snapshot */
+let switcherOpen = false;
 
 function setHidden(hide: boolean): void {
-  if (hide === hiddenByFullscreen) return;
   hiddenByFullscreen = hide;
+}
+
+function setSwitcher(hide: boolean): void {
+  if (hide === switcherOpen) return;
+  switcherOpen = hide;
+  // hide the whole transparent overlay while the system switcher covers the desktop; no stale/fragmented snow
   const v = hide ? "hidden" : "visible";
   glCanvas.style.visibility = v;
   fxCanvas.style.visibility = v;
@@ -55,6 +62,9 @@ async function pollWindows(): Promise<void> {
   pollBusy = true;
   try {
     const s = await api.snapshot();
+    const sw = !!s.switching;
+    setSwitcher(sw);
+    if (sw) return; // keep the previous snapshot: Alt+Tab temporarily hides/moves windows and is not a desktop change
     if (s.width > 0 && (Math.abs(s.width - W) > 1 || Math.abs(s.height - H) > 1)) applySize();
     setHidden(!!s.fullscreen);
     world.applySnapshot(s);
@@ -95,6 +105,13 @@ async function frame(): Promise<void> {
     if (dt > 0.05) dt = 0.05;
     if (dt < 0) dt = 0;
 
+    if (switcherOpen) {
+      // Alt+Tab / Task View is up: system UI owns the screen; keep the simulation calm, capture nothing
+      world.update(dt, -1, -1, false, false, false, false, 0);
+      setCatching(false);
+      return;
+    }
+
     if (updater.cardOpen) {
       // update dialog is modal: freeze pointer interactions on the snow scene, keep rendering behind it
       world.update(dt, -1, -1, false, false, false, false, 0);
@@ -107,8 +124,11 @@ async function frame(): Promise<void> {
     }
 
     if (hiddenByFullscreen) {
-      // keep the simulation alive with neutral input, but draw nothing and capture no mouse
+      // keep the simulation alive with neutral input (no grabbing / rolling), but keep drawing so the
+      // fullscreen window's own top fairy lights remain visible; its occluder clips everything else away
       world.update(dt, -1, -1, false, false, false, false, 0);
+      gl.draw(world);
+      fx.draw(world);
       setCatching(false);
       return;
     }
@@ -121,8 +141,10 @@ async function frame(): Promise<void> {
 
     const overProp = world.hoveringProp(cur.x, cur.y);
     const overBall = world.holding || world.hoveringBall(cur.x, cur.y);
-    // while right-button rolling, keep mouse capture so the underlying window gets no context menu
-    setCatching(overBall || overProp || world.rolling);
+    const overTree = world.hoveringTree(cur.x, cur.y);
+    const overSling = world.hoveringSlingshot(cur.x, cur.y);
+    // while right-button rolling or dragging the tree, keep mouse capture so the underlying window gets no clicks
+    setCatching(overBall || overProp || overTree || overSling || world.rolling);
     // the mouse cursor always stays the normal arrow on purpose: grabbing an item never changes the
     // cursor shape, so you can always see what is in your hand from the item itself
   } catch {
@@ -177,6 +199,12 @@ function onTray(id: string): void {
       break;
     case "prop:scarf":
       world.restockProp("scarf");
+      break;
+    case "prop:christmas":
+      world.restockProp("christmas");
+      break;
+    case "prop:slingshot":
+      world.restockProp("slingshot");
       break;
     case "guide":
       api.showGuide();

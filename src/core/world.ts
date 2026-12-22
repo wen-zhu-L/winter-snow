@@ -29,6 +29,87 @@ export interface Burst {
   maxLife: number;
 }
 
+export interface ScreenRect {
+  l: number;
+  t: number;
+  r: number;
+  b: number;
+  /** corner radius (logical px) of the visible rounded rect; 0 = square */
+  rad?: number;
+  /** top-level HWND string for real windows (occluders only) */
+  id?: string;
+}
+
+/** Bottom-right Christmas tree: sits on the taskbar edge, click-drag to move. (x, y) is the trunk base. */
+export interface ChristmasTree {
+  id: number;
+  x: number;
+  y: number;
+  init: boolean;
+  dragging: boolean;
+  grabX: number;
+  grabY: number;
+  /** lean angle (radians) when struck by a snowball / trunk; 0 = standing upright */
+  tilt: number;
+  tiltV: number;
+  /** brief cooldown so one impact doesn't stack impulses every frame */
+  hitCd: number;
+}
+
+/** One branch growing out of the bare tree supply; it can be plucked off and used as a twig prop. */
+export interface BareBranch {
+  id: number;
+  /** attachment point on the trunk, relative to the tree base (negative y = upward) */
+  ox: number;
+  sy: number;
+  /** unit direction pointing outward from the trunk */
+  dx: number;
+  dy: number;
+  /** branch length in px */
+  len: number;
+  /** look seed: chooses one of the distinct branch silhouettes and stays with the plucked twig */
+  seed: number;
+  plucked: boolean;
+}
+
+/** Leafless tree standing in the twig supply slot; all branches must be plucked before the trunk can be uprooted. */
+export interface BareTree {
+  branches: BareBranch[];
+  /** wobble timer when someone tries to pull the trunk before all branches are gone */
+  shake: number;
+}
+
+/** Bottom-edge slingshot: load a snowball onto the pouch, pull back and release to launch it. */
+export interface Slingshot {
+  id: number;
+  /** base centre on the taskbar edge */
+  x: number;
+  y: number;
+  init: boolean;
+  /** snowball currently seated in the pouch (null when empty) */
+  loadedBallId: number | null;
+  pulling: boolean;
+  /** current draw offset of the pouch from its rest point */
+  pullDX: number;
+  pullDY: number;
+  /** offset from cursor to ball centre when the pull started */
+  grabX: number;
+  grabY: number;
+  /** true while the wooden frame itself is being dragged around the screen */
+  dragging: boolean;
+  /** offset from cursor to base point when the frame drag started */
+  grabXFrame: number;
+  grabYFrame: number;
+  /** lean angle (radians) when struck; a knocked-over slingshot can be picked up and stood upright again */
+  tilt: number;
+  tiltV: number;
+  hitCd: number;
+}
+
+/** Pouch rest height above the slingshot base, and how far the ball centre sits above the pouch anchor. */
+export const SLING_ANCHOR_UP = 62;
+export const SLING_BALL_LIFT = 0.55;
+
 export interface Pile {
   id: string;
   isGround: boolean;
@@ -53,6 +134,8 @@ export interface Pile {
   occl: Float32Array | null;
   /** ground pile only: per-column max bottom y of front windows/popups; snow above this line is hidden */
   occlBot?: Float32Array | null;
+  /** exact rects of every window/dialog/popup in front of this pile (front to back) */
+  frontOccluders?: ScreenRect[];
 }
 
 export interface Ball {
@@ -156,18 +239,27 @@ export interface PropMenu {
 }
 
 /** One click on the tray menu 「道具」 entry adds the classic batch sizes to each bottom-right supply pile. */
-const RESTOCK: Record<PropKind, number> = { coal: 8, twig: 2, carrot: 1, scarf: 1 };
-const START_STOCK: Record<PropKind, number> = { coal: 12, twig: 2, carrot: 1, scarf: 1 };
+const RESTOCK: Record<PropKind, number> = { coal: 8, twig: 1, carrot: 1, scarf: 1 };
+const START_STOCK: Record<PropKind, number> = { coal: 12, twig: 1, carrot: 1, scarf: 1 };
 /** Upper bound of physical lumps the coal heap can hold (tray refills add up to 8, ignored beyond this). */
-export const COAL_HEAP_MAX = 40;
+export const COAL_HEAP_MAX = 20;
 /** Local y of the coal heap floor (relative to the coal supply slot anchor). */
 const COAL_FLOOR_DY = 22;
 const COAL_HALF_W = 38;
+/** Collision radius factor covering the widest point of the drawn coal polygon (1.15 * r). */
+const COAL_VISUAL_R = 1.16;
 /** How long a coal lump must stay nearly still before it goes to sleep (stops all motion/rotation). */
 const COAL_SLEEP_AFTER = 0.3;
 
 /** Native prop sizes (px) — independent of snowball size; the + / - keys scale them further. */
 export const PROP_SIZE = { coal: 6.6, twigLen: 44, carrotLen: 36, scarfR: 17 } as const;
+
+/** The uprooted bare-tree trunk doubles as an oversized twig prop (special look seed + natural length). */
+export const TRUNK_TWIG_SEED = 9.37;
+export const TRUNK_TWIG_LEN = 108;
+/** Baseball-style trunk swing: the root stays at the cursor and the tip sweeps onward from its
+ *  current pointing direction through this full arc. */
+export const TRUNK_SWING_SWEEP = Math.PI * 0.92;
 
 /** Default orientation (radians) when an item is first picked up from the supply pile. */
 export const PROP_DEFAULT_ROT: Record<PropKind, number> = { coal: 0, twig: -0.24, carrot: 0.17, scarf: 0 };
@@ -181,18 +273,59 @@ export const PROP_SCALE_MAX = 3.5;
 export const PROP_SCALE_STEP = 1.12;
 
 /** Vertical distance from a supply slot anchor y down to the item's bottom, used to seat it on the snow. */
-const SUPPLY_BOTTOM: Record<PropKind, number> = { coal: 18, twig: 8, carrot: 8, scarf: 12 };
+const SUPPLY_BOTTOM: Record<PropKind, number> = { coal: 18, twig: 0, carrot: 0, scarf: 12 };
 /** Look seeds given to fresh items taken from the supply piles (kept for life: hand → snowman / snow). */
 const SUPPLY_SEED: Record<PropKind, number> = { coal: 4.2, twig: 1.3, carrot: 5.2, scarf: 0.7 };
 const PROP_KINDS: PropKind[] = ["coal", "twig", "carrot", "scarf"];
 
-/** Fresh heap of 12 irregular coal lumps. Positions are pre-settled so the pile starts perfectly still. */
+/** Fresh leafless tree: 7 branches of different lengths, angles and silhouettes attached along the trunk. */
+function makeBareBranches(): BareBranch[] {
+  // [attach y, attach x, dir x, dir y, length, seed (floor(seed) % 4 picks the twig silhouette)]
+  const spec: [number, number, number, number, number, number][] = [
+    [-28, -4.5, -0.93, -0.36, 44, 0.37],
+    [-39, 4.2, 0.95, -0.31, 41, 1.44],
+    [-52, -3.6, -0.85, -0.53, 38, 2.63],
+    [-63, 3.2, 0.88, -0.47, 35, 3.58],
+    [-78, -2.6, -0.72, -0.69, 30, 4.29],
+    [-86, 2.2, 0.7, -0.71, 27, 5.51],
+    [-104, -0.4, -0.3, -0.95, 25, 6.34],
+  ];
+  return spec.map(([sy, ox, dx, dy, len, seed], i) => ({
+    id: i + 1,
+    ox,
+    sy,
+    dx,
+    dy,
+    len,
+    seed,
+    plucked: false,
+  }));
+}
+
+function makeBareTree(): BareTree {
+  return { branches: makeBareBranches(), shake: 0 };
+}
+
+/** Fresh heap of 12 irregular coal lumps, pre-settled into a neat little triangular pile (5 + 4 + 3).
+ *  Spacing respects the visual collision radius (COAL_VISUAL_R) so no two lumps overlap. */
 function makeCoalHeap(): CoalLump[] {
+  // [x, y, radius, rotation]; each row rests between the lumps of the row below
   const base: [number, number, number, number][] = [
-    [-31.8, 15.8, 6.2, -1.258], [-15.48, 15.4, 6.6, -0.528], [-3.87, 15.8, 6.2, -0.624],
-    [20.11, 15.4, 6.6, 1.229], [31.8, 15.8, 6.2, 1.258], [-32.4, 4.07, 5.6, -2.75],
-    [-9.3, 5.27, 6.2, -0.532], [7.93, 15.8, 6.2, 0.312], [26.88, 5.74, 5.6, 1.765],
-    [-22.92, 8.35, 5.4, -2.579], [2.15, 5.97, 5.8, 0.027], [13.15, 6.58, 5.2, 0.414],
+    // bottom row (5)
+    [-30.0, 16.0, 6.0, -0.22],
+    [-15.0, 15.9, 6.1, 0.18],
+    [0.0, 16.0, 6.0, -0.08],
+    [15.0, 15.9, 6.1, 0.24],
+    [30.0, 16.0, 6.0, -0.16],
+    // middle row (4)
+    [-22.5, 3.8, 5.4, 0.14],
+    [-7.5, 3.8, 5.7, -0.2],
+    [7.5, 3.8, 5.4, 0.2],
+    [22.5, 3.8, 5.7, -0.12],
+    // top row (3)
+    [-15.0, -6.4, 4.5, -0.28],
+    [0.0, -6.4, 4.7, 0.1],
+    [15.0, -6.4, 4.5, 0.26],
   ];
   return base.map(([dx, dy, r, rot], i) => ({
     dx,
@@ -278,20 +411,6 @@ export function pileCoverAt(p: Pile, x: number): number {
   return oc[i] * (1 - t) + oc[i + 1] * t;
 }
 
-/**
- * Fraction (0..1) of this pile's top strip (snow crest + light string band) that is covered by a
- * window in front. Used to decide whether a light string is hidden entirely (window went behind
- * another window) or shown in full (avoiding ugly chopped-up strings).
- */
-export function pileCoveredFraction(p: Pile): number {
-  const oc = p.occl;
-  if (!oc || p.cols <= 0) return 0;
-  const yLimit = p.topY + 26;
-  let covered = 0;
-  for (let i = 0; i < p.cols; i++) if (oc[i] <= yLimit) covered++;
-  return covered / p.cols;
-}
-
 /** Highest snow this column of the pile can hold (desktop icon caps have a lumpy per-column profile). */
 function colCap(p: Pile, i: number): number {
   return p.profile ? p.maxH * p.profile[i] : p.maxH;
@@ -363,10 +482,18 @@ export class World {
   private nextPropId = 1;
   /** physical coal lumps of the bottom-right coal heap (pick the exact lump you click; others roll down) */
   coalHeap: CoalLump[] = makeCoalHeap();
+  /** bottom-right leafless tree: pluck every branch to use as a twig, then uproot the trunk */
+  bareTree: BareTree = makeBareTree();
+  /** bottom-right holiday trees, freely draggable with the left mouse button */
+  christmasTrees: ChristmasTree[] = [];
+  private nextTreeId = 1;
+  /** slingshots standing along the bottom edge (one is planted on start; tray can generate more) */
+  slingshots: Slingshot[] = [];
+  private nextSlingId = 1;
   /** right-click delete popup (null when closed) */
   propMenu: PropMenu | null = null;
   /** window rects in front of the desktop: flakes / balls / props are clipped out of them (snow stays on the desktop) */
-  occluders: { l: number; t: number; r: number; b: number }[] = [];
+  occluders: ScreenRect[] = [];
   /** recent cursor samples while a snowball is held: used to measure the flick velocity on release */
   private samples: { t: number; x: number; y: number }[] = [];
 
@@ -393,6 +520,12 @@ export class World {
 
   private heldBall: Ball | null = null;
   private rollBall: Ball | null = null;
+  /** baseball-style swing timer while the uprooted trunk is in hand (0 = idle) */
+  private swingT = 0;
+  private swingDur = Cfg.batSwingDur;
+  private swingDir = 1;
+  /** orientation of the trunk at the instant a swing started (the swing continues from here) */
+  private swingStartRot = 0;
   /** ball-centre offset from the cursor at the moment a drag / roll started (keeps the cursor glued to the same spot on the ball) */
   private grabX = 0;
   private grabY = 0;
@@ -408,6 +541,10 @@ export class World {
     return this.heldBall !== null || this.heldProp !== null;
   }
 
+  get draggingTree(): boolean {
+    return this.christmasTrees.some((t) => t.dragging);
+  }
+
   /** Decoration item currently carried by the cursor (null when none). */
   get holdingProp(): PropKind | null {
     return this.heldProp;
@@ -418,9 +555,27 @@ export class World {
     return this.heldScale;
   }
 
-  /** Orientation of the carried decoration in radians (set with the mouse wheel). */
+  /** Orientation of the carried decoration in radians (set with the mouse wheel; animated during a trunk swing). */
   get holdingPropRot(): number {
+    if (this.swingT > 0 && this.heldProp === "twig" && Math.abs(this.heldSeed - TRUNK_TWIG_SEED) < 0.01) {
+      const t = clamp(1 - this.swingT / this.swingDur, 0, 1);
+      const e = 1 - Math.pow(1 - t, 3);
+      return this.swingStartRot + this.swingDir * TRUNK_SWING_SWEEP * e;
+    }
     return this.heldRot;
+  }
+
+  /** Progress of the trunk swing for the swoosh trail (null when idle). */
+  get swingArc(): { t: number; dir: number; start: number; sweep: number; len: number } | null {
+    if (this.swingT <= 0 || this.heldProp !== "twig" || Math.abs(this.heldSeed - TRUNK_TWIG_SEED) >= 0.01) return null;
+    const t = clamp(1 - this.swingT / this.swingDur, 0, 1);
+    return {
+      t,
+      dir: this.swingDir,
+      start: this.swingStartRot,
+      sweep: TRUNK_SWING_SWEEP,
+      len: PROP_SIZE.twigLen * this.heldScale,
+    };
   }
 
   /** Look seed of the carried decoration (keeps the exact same lump/shape from hand to snowman). */
@@ -434,20 +589,350 @@ export class World {
   }
 
   /** Called from the tray menu 「道具」 submenu: generate one fresh item of that kind. */
-  restockProp(kind: PropKind): void {
+  restockProp(kind: PropKind | "christmas" | "slingshot"): void {
+    if (kind === "christmas") {
+      this.spawnChristmasTree();
+      return;
+    }
+    if (kind === "slingshot") {
+      this.spawnSlingshot();
+      return;
+    }
+    if (kind === "twig") {
+      // the old twig refill now generates a fresh leafless tree instead of loose twigs
+      this.regenerateBareTree();
+      return;
+    }
     this.addStock(kind);
   }
 
-  /** Pile a fresh coal lump on top of the heap (falls onto the rest; ignored when the heap is already full). */
+  /** Replace the current bare tree with a fresh full-branched one (or plant it again after uprooting). */
+  private regenerateBareTree(): void {
+    if (this.stock.twig <= 0) {
+      this.supplyY.twig = this.supplyTargetY("twig");
+      this.supplyVy.twig = 0;
+    }
+    this.bareTree = makeBareTree();
+    this.stock.twig = 1;
+  }
+
+  /** Tray 「生成圣诞树」: plant another tree along the bottom edge, left of the supply row. */
+  private spawnChristmasTree(): void {
+    if (this.W <= 0) return;
+    const base = this.W - 310;
+    let x = clamp(base, 58, Math.max(58, this.W - 58));
+    for (let k = 0; k < 16; k++) {
+      const cand = clamp(base - k * 110, 58, Math.max(58, this.W - 58));
+      if (!this.christmasTrees.some((t) => Math.abs(t.x - cand) < 80)) {
+        x = cand;
+        break;
+      }
+      x = cand;
+    }
+    this.christmasTrees.push({
+      id: this.nextTreeId++,
+      x,
+      y: this.treeBottomY(),
+      init: true,
+      dragging: false,
+      grabX: 0,
+      grabY: 0,
+      tilt: 0,
+      tiltV: 0,
+      hitCd: 0,
+    });
+  }
+
+  /** Tray 「生成弹弓」: place another slingshot along the bottom edge, left of existing ones. */
+  private spawnSlingshot(): void {
+    if (this.W <= 0) return;
+    const base = this.W - 470;
+    let x = clamp(base, 46, Math.max(46, this.W - 46));
+    for (let k = 0; k < 16; k++) {
+      const cand = clamp(base - k * 120, 46, Math.max(46, this.W - 46));
+      if (!this.slingshots.some((s) => Math.abs(s.x - cand) < 70)) {
+        x = cand;
+        break;
+      }
+      x = cand;
+    }
+    this.slingshots.push(this.makeSlingshot(x, this.treeBottomY()));
+  }
+
+  private makeSlingshot(x: number, y: number): Slingshot {
+    return {
+      id: this.nextSlingId++,
+      x,
+      y,
+      init: true,
+      loadedBallId: null,
+      pulling: false,
+      pullDX: 0,
+      pullDY: 0,
+      grabX: 0,
+      grabY: 0,
+      dragging: false,
+      grabXFrame: 0,
+      grabYFrame: 0,
+      tilt: 0,
+      tiltV: 0,
+      hitCd: 0,
+    };
+  }
+
+  /** Keep a slingshot base inside the desktop: any position on screen is allowed, top/bottom included. */
+  private clampSlingshot(s: Slingshot): void {
+    const minX = 34;
+    const maxX = Math.max(minX, this.W - 34);
+    const minY = 92;
+    const maxY = Math.max(minY, this.H - 2);
+    s.x = clamp(s.x, minX, maxX);
+    s.y = clamp(s.y, minY, maxY);
+  }
+
+  private ensureSlingshotsPlaced(): void {
+    if (this.W <= 0 || this.groundTop <= 0) return;
+    if (!this.slingshots.length) {
+      const x = clamp(this.W - 470, 46, Math.max(46, this.W - 46));
+      this.slingshots.push(this.makeSlingshot(x, this.treeBottomY()));
+    }
+    // keep each slingshot wherever the user dragged it; only nudge it back into the screen on resize
+    for (const s of this.slingshots) this.clampSlingshot(s);
+  }
+
+  /** True while any slingshot band is being drawn back. */
+  get slingPulling(): boolean {
+    return this.slingshots.some((s) => s.pulling);
+  }
+
+  /** True while any slingshot frame is being dragged around the screen. */
+  get slingDragging(): boolean {
+    return this.slingshots.some((s) => s.dragging);
+  }
+
+  private slingBall(s: Slingshot): Ball | null {
+    return s.loadedBallId !== null ? this.ballById(s.loadedBallId) : null;
+  }
+
+  /** Is this snowball currently seated in a slingshot pouch? */
+  private isBallLoaded(b: Ball): boolean {
+    for (const s of this.slingshots) if (s.loadedBallId === b.id) return true;
+    return false;
+  }
+
+  /** Resting centre of a loaded snowball on the pouch. */
+  private slingAnchor(s: Slingshot, b: Ball): { x: number; y: number } {
+    return { x: s.x, y: s.y - SLING_ANCHOR_UP - b.r * SLING_BALL_LIFT };
+  }
+
+  private slingshotFrameHit(s: Slingshot, mx: number, my: number): boolean {
+    if (!s.init) return false;
+    const lp = this.tiltLocal(s.tilt || 0, mx - s.x, my - s.y);
+    const dx = Math.abs(lp.u);
+    const up = -lp.v;
+    if (up < -8 || up > 102) return false;
+    // narrow handle, wider fork arms / pouch area
+    const halfW = up < 30 ? 12 : up < 54 ? 24 : 30;
+    return dx <= halfW;
+  }
+
+  /** Interactive hover on any slingshot frame / loaded ball (keeps input capture active). */
+  hoveringSlingshot(mx: number, my: number): boolean {
+    if (mx < 0) return false;
+    if (this.slingPulling || this.slingDragging) return true;
+    if (this.pointCovered(mx, my)) return false;
+    for (let i = this.slingshots.length - 1; i >= 0; i--) {
+      const s = this.slingshots[i];
+      if (this.slingshotFrameHit(s, mx, my)) return true;
+      const b = this.slingBall(s);
+      if (b) {
+        const rr = b.r + Cfg.grabPad + 4;
+        const dx = mx - b.x;
+        const dy = my - b.y;
+        if (dx * dx + dy * dy <= rr * rr) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Topmost slingshot whose wooden frame/pouch is under the cursor (for moving it around). */
+  private slingshotFrameAt(mx: number, my: number): Slingshot | null {
+    if (mx < 0 || this.pointCovered(mx, my)) return null;
+    for (let i = this.slingshots.length - 1; i >= 0; i--) {
+      const s = this.slingshots[i];
+      if (this.slingshotFrameHit(s, mx, my)) return s;
+    }
+    return null;
+  }
+
+  /** Slingshot with a loaded ball under the cursor, for starting a draw (the frame is dragged, not pulled). */
+  private slingshotPullTargetAt(mx: number, my: number): Slingshot | null {
+    if (mx < 0 || this.pointCovered(mx, my)) return null;
+    for (let i = this.slingshots.length - 1; i >= 0; i--) {
+      const s = this.slingshots[i];
+      const b = this.slingBall(s);
+      if (!b) continue;
+      const rr = b.r + Cfg.grabPad + 5;
+      const dx = mx - b.x;
+      const dy = my - b.y;
+      if (dx * dx + dy * dy <= rr * rr) return s;
+    }
+    return null;
+  }
+
+  /** Seat a carried snowball on the nearest empty slingshot when released over it. */
+  private tryLoadSlingshot(b: Ball, mx: number, my: number): boolean {
+    let best: Slingshot | null = null;
+    let bestD = Infinity;
+    for (const s of this.slingshots) {
+      if (!s.init || s.loadedBallId !== null) continue;
+      const ay = s.y - SLING_ANCHOR_UP - b.r * SLING_BALL_LIFT;
+      const d = Math.hypot(mx - s.x, my - ay);
+      const lim = 58 + b.r * 0.45;
+      if (d <= lim && d < bestD) {
+        bestD = d;
+        best = s;
+      }
+    }
+    if (!best) return false;
+    this.loadSlingshot(best, b);
+    return true;
+  }
+
+  private loadSlingshot(s: Slingshot, b: Ball): void {
+    this.detachBall(b);
+    s.loadedBallId = b.id;
+    s.pulling = false;
+    s.pullDX = 0;
+    s.pullDY = 0;
+    s.tilt = 0;
+    s.tiltV = 0;
+    const a = this.slingAnchor(s, b);
+    b.x = a.x;
+    b.y = a.y;
+    b.vx = 0;
+    b.vy = 0;
+    b.resting = false;
+    b.held = false;
+    b.fallPeak = b.y + b.r;
+  }
+
+  /** Move the pouch + ball with the cursor while drawing the slingshot back (clamped to max pull). */
+  private aimSlingshot(s: Slingshot, b: Ball, mx: number, my: number): void {
+    const a = this.slingAnchor(s, b);
+    let dx = mx + s.grabX - a.x;
+    let dy = my + s.grabY - a.y;
+    const len = Math.hypot(dx, dy);
+    const maxPull = Cfg.slingMaxPull;
+    if (len > maxPull) {
+      dx = (dx / len) * maxPull;
+      dy = (dy / len) * maxPull;
+    }
+    let bx = a.x + dx;
+    let by = a.y + dy;
+    // keep the loaded ball inside the desktop and above the taskbar while aiming
+    bx = clamp(bx, b.r + 2, Math.max(b.r + 2, this.W - b.r - 2));
+    const maxY = Math.max(b.r + 2, (this.groundTop > 0 ? this.groundTop : this.H) - b.r - 4);
+    by = clamp(by, b.r + 2, Math.min(this.H - b.r - 2, maxY));
+    s.pullDX = bx - a.x;
+    s.pullDY = by - a.y;
+    b.x = bx;
+    b.y = by;
+    b.vx = 0;
+    b.vy = 0;
+    b.resting = false;
+  }
+
+  /** Release the draw: launch the ball opposite the pull direction with speed scaled by draw distance. */
+  private releaseSlingshot(s: Slingshot, b: Ball): void {
+    const a = this.slingAnchor(s, b);
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy);
+    s.pulling = false;
+    b.held = false;
+    b.resting = false;
+    if (dist < Cfg.slingMinPull) {
+      // tiny pull: cancel and settle the ball back onto the pouch
+      s.pullDX = 0;
+      s.pullDY = 0;
+      b.x = a.x;
+      b.y = a.y;
+      b.vx = 0;
+      b.vy = 0;
+      return;
+    }
+    const power = clamp(dist / Cfg.slingMaxPull, 0, 1);
+    const sizeK = clamp(
+      Math.pow(Cfg.throwRefR / Math.max(1, b.r), Cfg.throwMass),
+      Cfg.throwMinFactor,
+      Cfg.throwMaxFactor,
+    );
+    const speed = (Cfg.slingBaseSpeed + power * Cfg.slingPowerSpeed) * sizeK;
+    b.vx = (-dx / dist) * speed;
+    b.vy = (-dy / dist) * speed;
+    b.fallPeak = b.y + b.r;
+    s.loadedBallId = null;
+    s.pullDX = 0;
+    s.pullDY = 0;
+  }
+
+  /** Keep loaded balls seated on their slingshot pouches (or at the drawn-back point while aiming). */
+  private stepSlingshots(): void {
+    for (const s of this.slingshots) {
+      if (s.loadedBallId === null) {
+        s.pulling = false;
+        continue;
+      }
+      const b = this.ballById(s.loadedBallId);
+      if (!b) {
+        s.loadedBallId = null;
+        s.pulling = false;
+        s.pullDX = 0;
+        s.pullDY = 0;
+        continue;
+      }
+      const a = this.slingAnchor(s, b);
+      if (!s.pulling) {
+        s.pullDX = 0;
+        s.pullDY = 0;
+        b.x = a.x;
+        b.y = a.y;
+      } else {
+        b.x = a.x + s.pullDX;
+        b.y = a.y + s.pullDY;
+      }
+      b.vx = 0;
+      b.vy = 0;
+      b.resting = false;
+      b.held = false;
+    }
+  }
+
+  /** Pile a fresh coal lump above the heap; it drops in as a separate body and stacks without overlapping. */
+  private coalSpawnSeq = 0;
   private spawnCoalLump(): boolean {
     if (this.coalHeap.length >= COAL_HEAP_MAX) return false;
+    const r = 5.2 + Math.random() * 1.1;
+    // spawn clear above the current top so simultaneous refills never start overlapped
+    let dy = -12;
+    if (this.coalHeap.length) {
+      let top = Infinity;
+      for (const k of this.coalHeap) top = Math.min(top, k.dy - k.r * COAL_VISUAL_R);
+      dy = top - (r + 6.6) * COAL_VISUAL_R - 5;
+    }
+    const lanes = [-16, 6, -4, 18, -22, 12, 0, 22, -10, 4];
+    const lane = lanes[this.coalSpawnSeq % lanes.length];
+    this.coalSpawnSeq++;
+    const lim = Math.max(0, COAL_HALF_W - r * 1.15);
+    const dx = clamp(lane + (Math.random() - 0.5) * 4, -lim, lim);
     this.coalHeap.push({
-      dx: (Math.random() - 0.5) * 16,
-      dy: -8 - Math.random() * 10,
-      r: 5.4 + Math.random() * 1.2,
+      dx,
+      dy,
+      r,
       seed: Math.random() * 9 + 0.5,
       rot: (Math.random() - 0.5) * 0.6,
-      vx: (Math.random() - 0.5) * 30,
+      vx: (Math.random() - 0.5) * 14,
       vy: 0,
       sleep: 0,
     });
@@ -461,7 +946,7 @@ export class World {
       case "coal":
         return xr - 178;
       case "twig":
-        return xr - 108;
+        return xr - 130;
       case "carrot":
         return xr - 60;
       default:
@@ -543,12 +1028,13 @@ export class World {
       if (k.vy > 1200) k.vy = 1200;
       k.dx += k.vx * dt;
       k.dy += k.vy * dt;
-      // slot walls
-      if (k.dx < -COAL_HALF_W + k.r) {
-        k.dx = -COAL_HALF_W + k.r;
+      // slot walls (keep the whole drawn lump inside the slot)
+      const wall = COAL_HALF_W - k.r * 1.15;
+      if (k.dx < -wall) {
+        k.dx = -wall;
         k.vx = Math.abs(k.vx) * 0.25;
-      } else if (k.dx > COAL_HALF_W - k.r) {
-        k.dx = COAL_HALF_W - k.r;
+      } else if (k.dx > wall) {
+        k.dx = wall;
         k.vx = -Math.abs(k.vx) * 0.25;
       }
       // floor
@@ -561,8 +1047,9 @@ export class World {
         if (Math.abs(k.vx) < 2) k.vx = 0;
       }
     }
-    // pairwise collisions (a few relaxation passes -> lumps above slide down naturally)
-    for (let pass = 0; pass < 3; pass++) {
+    // pairwise collisions: 60 cheap relaxation passes (heap is capped at 20 lumps) fully settle even after refills
+    const sep = (a: CoalLump, b: CoalLump): number => (a.r + b.r) * COAL_VISUAL_R + 0.35;
+    for (let pass = 0; pass < 60; pass++) {
       for (let i = 0; i < n; i++) {
         const a = heap[i];
         for (let j = i + 1; j < n; j++) {
@@ -571,7 +1058,7 @@ export class World {
           let nx = b.dx - a.dx;
           let ny = b.dy - a.dy;
           let d = Math.hypot(nx, ny);
-          const minD = a.r + b.r - 0.6;
+          const minD = sep(a, b);
           if (d >= minD) continue;
           if (d < 0.001) {
             nx = (i % 2 ? 1 : -1) * 0.5;
@@ -632,15 +1119,29 @@ export class World {
         if (!awake[i]) continue;
         const k = heap[i];
         if (k.dy > COAL_FLOOR_DY - k.r) k.dy = COAL_FLOOR_DY - k.r;
-        if (k.dx < -COAL_HALF_W + k.r) k.dx = -COAL_HALF_W + k.r;
-        else if (k.dx > COAL_HALF_W - k.r) k.dx = COAL_HALF_W - k.r;
+        const wall = COAL_HALF_W - k.r * 1.15;
+        if (k.dx < -wall) k.dx = -wall;
+        else if (k.dx > wall) k.dx = wall;
       }
     }
     // rolling comes from actual horizontal displacement, never from leftover solver velocity;
-    // a lump that barely moves for COAL_SLEEP_AFTER seconds freezes completely
+    // a lump only freezes once it barely moves AND is fully clear of every neighbour
     for (let i = 0; i < n; i++) {
       if (!awake[i]) continue;
       const k = heap[i];
+      let overlapping = false;
+      for (let j = 0; j < n; j++) {
+        if (j === i) continue;
+        const o = heap[j];
+        if (Math.hypot(k.dx - o.dx, k.dy - o.dy) < sep(k, o) - 0.3) {
+          overlapping = true;
+          break;
+        }
+      }
+      if (overlapping) {
+        k.sleep = 0;
+        continue;
+      }
       const mx = k.dx - oldX[i];
       const my = k.dy - oldY[i];
       const moved = Math.hypot(mx, my);
@@ -669,7 +1170,7 @@ export class World {
       if (sy + k.dy - k.r >= surf - 0.5) continue;
       const dx = mx - (sx + k.dx);
       const dy = my - (sy + k.dy);
-      const rr = k.r + 1.5;
+      const rr = k.r * 1.15 + 1.5;
       if (dx * dx + dy * dy <= rr * rr) return i;
     }
     return -1;
@@ -696,11 +1197,146 @@ export class World {
   /** Bottom-right supply piles: kinds with stock left, seated on the snow surface at fixed slots. */
   supplyItems(): SupplyItem[] {
     // coal uses per-lump hit testing (coalHitIndex); its circle only covers the hovering fallback
-    const hit: Record<PropKind, number> = { coal: 34, twig: 26, carrot: 24, scarf: 28 };
+    const hit: Record<PropKind, number> = { coal: 34, twig: 26, carrot: 30, scarf: 28 };
     return PROP_KINDS.filter((k) => this.stock[k] > 0).map((kind) => {
       const y = this.supplyInit ? this.supplyY[kind] : this.supplyTargetY(kind);
       return { kind, x: this.supplyX(kind), y, hitR: hit[kind] };
     });
+  }
+
+  /** Index of the Christmas tree under the pointer (topmost drawn first? no — last added wins), -1 if none. */
+  private treeHitIndex(mx: number, my: number): number {
+    if (mx < 0 || this.pointCovered(mx, my)) return -1;
+    for (let i = this.christmasTrees.length - 1; i >= 0; i--) {
+      const t = this.christmasTrees[i];
+      if (!t.init) continue;
+      const lp = this.tiltLocal(t.tilt || 0, mx - t.x, my - t.y);
+      const dx = Math.abs(lp.u);
+      const up = -lp.v;
+      if (up < -12 || up > 218 || dx > 58) continue;
+      // narrow near the star, wider toward the lower boughs
+      const halfW = up < 30 ? 17 : up < 72 ? 36 : 58;
+      if (dx <= halfW) return i;
+    }
+    return -1;
+  }
+
+  /** Bottom attachment y for the tree: always sits on the taskbar edge, never on top of the snow layer. */
+  private treeBottomY(): number {
+    return Math.max(34, this.groundTop > 0 ? this.groundTop - 1 : this.H - 1);
+  }
+
+  /** Interactive hover for the Christmas tree (keeps the overlay from being click-through). */
+  hoveringTree(mx: number, my: number): boolean {
+    return this.draggingTree || this.treeHitIndex(mx, my) >= 0;
+  }
+
+  private ensureTreesPlaced(): void {
+    if (this.W <= 0 || this.groundTop <= 0) return;
+    if (!this.christmasTrees.length) {
+      this.christmasTrees.push({
+        id: this.nextTreeId++,
+        x: this.W - 74,
+        y: this.groundTop - 1,
+        init: true,
+        dragging: false,
+        grabX: 0,
+        grabY: 0,
+        tilt: 0,
+        tiltV: 0,
+        hitCd: 0,
+      });
+    }
+    for (const t of this.christmasTrees) {
+      t.x = clamp(t.x, 58, Math.max(58, this.W - 58));
+      t.y = clamp(t.y, 34, Math.max(34, this.H - 4));
+    }
+  }
+
+  /** Current base position of the bare tree in the twig supply slot, or null when it has been uprooted. */
+  private bareTreePos(): { x: number; y: number } | null {
+    if (this.W <= 0 || this.stock.twig <= 0) return null;
+    return {
+      x: this.supplyX("twig"),
+      y: this.supplyInit ? this.supplyY.twig : this.supplyTargetY("twig"),
+    };
+  }
+
+  /** Exact hit test on the bare tree: branch index, trunk, or null. */
+  private bareTreeHit(mx: number, my: number): { branch: number } | { trunk: true } | null {
+    const pos = this.bareTreePos();
+    if (!pos || this.pointCovered(mx, my)) return null;
+    // buried under fresh snow: hidden and not clickable
+    const surf = this.supplySnowSurf("twig");
+    if (my > surf + 0.5) return null;
+    const lx = mx - pos.x;
+    const ly = my - pos.y;
+    let best = -1;
+    let bestD = Infinity;
+    for (let i = 0; i < this.bareTree.branches.length; i++) {
+      const b = this.bareTree.branches[i];
+      if (b.plucked) continue;
+      const d = World.segDist(lx, ly, b.ox, b.sy, b.ox + b.dx * b.len, b.sy + b.dy * b.len);
+      if (d <= 12 && d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    if (best >= 0) return { branch: best };
+    const up = -ly;
+    if (up >= -4 && up <= 111) {
+      const half = (up < 8 ? 16 : 13 - (up - 8) * 0.07) + 2;
+      if (Math.abs(lx) <= half) return { trunk: true };
+    }
+    return null;
+  }
+
+  /** Pull one branch off the bare tree straight into the hand, preserving its exact shape / length / angle. */
+  private pluckBareBranch(index: number): boolean {
+    const pos = this.bareTreePos();
+    const b = this.bareTree.branches[index];
+    if (!pos || !b || b.plucked) return false;
+    b.plucked = true;
+    this.rollBall = null;
+    this.heldProp = "twig";
+    this.heldScale = clamp(b.len / PROP_SIZE.twigLen, PROP_SCALE_MIN, PROP_SCALE_MAX);
+    this.heldRot = Math.atan2(b.dy, b.dx);
+    this.heldSeed = b.seed;
+    this.snowPuff(pos.x + b.ox, pos.y + b.sy, 3, 0.5);
+    return true;
+  }
+
+  /** Uproot the whole leafless tree once every branch has been plucked: the trunk goes straight into
+ *  the hand as an oversized twig prop (can be stuck into a snowball or dropped like any branch). */
+  private uprootBareTree(): void {
+    const pos = this.bareTreePos();
+    if (pos) this.snowPuff(pos.x, pos.y - 2, 10, 1);
+    this.rollBall = null;
+    this.heldProp = "twig";
+    this.heldScale = clamp(TRUNK_TWIG_LEN / PROP_SIZE.twigLen, PROP_SCALE_MIN, PROP_SCALE_MAX);
+    this.heldRot = -Math.PI / 2; // held upright like it stood, base at the cursor
+    this.heldSeed = TRUNK_TWIG_SEED;
+    this.bareTree = makeBareTree();
+    this.stock.twig = 0;
+  }
+
+  /** Small burst of snow powder for feedback when pulling branches / uprooting the trunk. */
+  private snowPuff(x: number, y: number, count: number, power: number): void {
+    for (let i = 0; i < count; i++) {
+      const a = -Math.PI * (0.15 + Math.random() * 0.7);
+      const sp = (40 + Math.random() * 95) * power;
+      const life = 0.32 + Math.random() * 0.3;
+      this.bursts.push({
+        x: x + (Math.random() - 0.5) * 14,
+        y: y - Math.random() * 6,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp,
+        r: 1.6 + Math.random() * 2.3,
+        alpha: 0.85,
+        life,
+        maxLife: life,
+      });
+    }
   }
 
   /** True when a front window / dialog / popup covers this screen point: snow & props there are hidden
@@ -723,6 +1359,7 @@ export class World {
       if (mx >= m.x && mx <= m.x + m.w && my >= m.y && my <= m.y + m.h) return true;
     }
     if (this.pointCovered(mx, my)) return false;
+    if (this.bareTreeHit(mx, my) !== null) return true;
     if (this.supplyAt(mx, my) !== null) return true;
     if (this.looseAt(mx, my) >= 0) return true;
     if (this.placedPropAt(mx, my) >= 0) return true;
@@ -735,6 +1372,8 @@ export class World {
     if (this.stock.coal > 0 && this.coalHitIndex(mx, my) >= 0) return "coal";
     for (const s of this.supplyItems()) {
       if (s.kind === "coal") continue;
+      // the leafless tree has per-branch / trunk hit testing (bareTreeHit), not a circle
+      if (s.kind === "twig") continue;
       // buried under fresh snow: not clickable until the snow is cleared again
       if (this.supplySnowSurf(s.kind) < s.y - 6) continue;
       const dx = mx - s.x;
@@ -764,6 +1403,12 @@ export class World {
         hr = PROP_SIZE.coal * s + 5;
         if (l.resting) cy = l.y - 6 * s;
       } else if (l.kind === "twig") {
+        if (Math.abs(l.seed - TRUNK_TWIG_SEED) < 0.01) {
+          // trunk: hit-test along its whole length (its x/y is the geometric centre)
+          const sh = this.loosePropShape(l);
+          if (World.segDist(mx, my, sh.ax, sh.ay, sh.bx, sh.by) <= sh.rr + 12) return i;
+          continue;
+        }
         hr = 23 * s + 4;
         if (l.resting) cy = l.y - 3 * s;
         else {
@@ -861,6 +1506,23 @@ export class World {
     return { x: clamp(x, 8, this.W - 8), y: best, pile: bestPile.id };
   }
 
+  /**
+   * Resting angle for a loose uprooted trunk: follow the local snow slope and account for the
+   * trunk's taper (thick root flare rests a little higher than the slim tip), so both ends sit
+   * flat on the snow instead of rooting the base in and lifting the tip.
+   */
+  private trunkRestAngle(pileId: string | null, x: number): number {
+    const taperTilt = Math.atan2(12.6, TRUNK_TWIG_LEN); // ~0.116 rad: root flare thicker than tip
+    const p = this.pileById(pileId);
+    if (!p || p.w < 2) return taperTilt;
+    const span = Math.min(26, p.w * 0.2);
+    const x1 = clamp(x - span, p.x0 + 0.01, p.x0 + p.w - 0.01);
+    const x2 = clamp(x + span, p.x0 + 0.01, p.x0 + p.w - 0.01);
+    if (x2 - x1 < 1) return taperTilt;
+    const slope = (pileSurfaceY(p, x2) - pileSurfaceY(p, x1)) / (x2 - x1);
+    return clamp(Math.atan(slope) + taperTilt, -0.55, 0.8);
+  }
+
   /** Public lookup: the snow pile with this id (ground pile included), or null when the window is gone. */
   pileById(id: string | null | undefined): Pile | null {
     if (!id) return null;
@@ -914,6 +1576,21 @@ export class World {
    * Decorations stuck on balls that just vanished (merged away / shattered) are knocked off as
    * free-falling items — same look, size and tilt — instead of silently disappearing.
    */
+  /**
+   * Where a detached placed decoration starts as a loose item. Normal props keep their anchor point;
+   * the long trunk is tracked by its geometric centre so it tumbles around its middle and never
+   * teleports sideways when it lands.
+   */
+  private loosePosFromPlaced(p: PlacedProp, b: Ball): { x: number; y: number } {
+    const ax = b.x + p.u * b.r;
+    const ay = b.y + p.v * b.r;
+    if (p.kind === "twig" && Math.abs(p.seed - TRUNK_TWIG_SEED) < 0.01) {
+      const L = PROP_SIZE.twigLen * p.scale;
+      return { x: ax + Math.cos(p.rot) * L * 0.5, y: ay + Math.sin(p.rot) * L * 0.5 };
+    }
+    return { x: ax, y: ay };
+  }
+
   private knockOffProps(balls: Ball[], kickVx: number, kickVy: number): void {
     if (!this.props.length) return;
     let touched = false;
@@ -925,13 +1602,12 @@ export class World {
         continue;
       }
       touched = true;
-      const ax = b.x + p.u * b.r;
-      const ay = b.y + p.v * b.r;
+      const pos = this.loosePosFromPlaced(p, b);
       this.loose.push({
         id: this.nextPropId++,
         kind: p.kind,
-        x: clamp(ax, 8, Math.max(8, this.W - 8)),
-        y: clamp(ay, 4, Math.max(4, this.H - 2)),
+        x: clamp(pos.x, 8, Math.max(8, this.W - 8)),
+        y: clamp(pos.y, 4, Math.max(4, this.H - 2)),
         seed: p.seed,
         scale: p.scale,
         vx: clamp(kickVx + (Math.random() - 0.5) * 140, -600, 600),
@@ -951,6 +1627,43 @@ export class World {
    * Anywhere else it is thrown off the hand and falls freely onto the snow below.
    */
   private placeProp(kind: PropKind, mx: number, my: number, scale: number, rot: number, seed: number): void {
+    // The uprooted trunk is long and double-ended: whichever end (root at the cursor, or the far
+    // tip) is pushed into a snowball sticks there, so both ends can be planted in a snowman.
+    if (kind === "twig" && Math.abs(seed - TRUNK_TWIG_SEED) < 0.01) {
+      const L = PROP_SIZE.twigLen * scale;
+      const dx = Math.cos(rot);
+      const dy = Math.sin(rot);
+      const tipX = mx + dx * L;
+      const tipY = my + dy * L;
+      let bestBall: Ball | null = null;
+      let bestTip = false;
+      let bestD = Infinity;
+      for (const b of this.balls) {
+        if (!b.alive || b.held || this.isBallLoaded(b)) continue;
+        const dr = Math.hypot(mx - b.x, my - b.y);
+        const dt = Math.hypot(tipX - b.x, tipY - b.y);
+        const rootIn = dr <= b.r + 1;
+        const tipIn = dt <= b.r + 1;
+        if (!rootIn && !tipIn) continue;
+        const useTip = tipIn && (!rootIn || dt < dr);
+        const d = useTip ? dt : dr;
+        if (d < bestD) {
+          bestD = d;
+          bestBall = b;
+          bestTip = useTip;
+        }
+      }
+      if (bestBall) {
+        const ax = bestTip ? tipX : mx;
+        const ay = bestTip ? tipY : my;
+        const u = clamp((ax - bestBall.x) / bestBall.r, -0.97, 0.97);
+        const v = clamp((ay - bestBall.y) / bestBall.r, -0.97, 0.97);
+        // mirrored rotation keeps the far end exactly where it was in hand while the chosen end is anchored
+        const placeRot = bestTip ? wrapAngle(rot + Math.PI) : rot;
+        this.props.push({ id: this.nextPropId++, kind, ballId: bestBall.id, u, v, rot: placeRot, scale, seed });
+        return;
+      }
+    }
     const b = this.ballAt(mx, my);
     if (b) {
       // exact drop point kept (no snapping, no auto-centering); works on any ball
@@ -961,8 +1674,17 @@ export class World {
     }
     // not on a ball: fly off the hand, then gravity takes over (see stepLoose)
     const f = this.cursorFlick();
-    const x = clamp(mx, 8, this.W - 8);
-    const y = clamp(my, 4, this.H - 2);
+    // the trunk is tracked at its geometric centre from the moment it leaves the hand: it spins
+    // around its middle while falling and lands exactly underneath itself (no sideways jump).
+    let x = mx;
+    let y = my;
+    if (kind === "twig" && Math.abs(seed - TRUNK_TWIG_SEED) < 0.01) {
+      const L = PROP_SIZE.twigLen * scale;
+      x = mx + Math.cos(rot) * L * 0.5;
+      y = my + Math.sin(rot) * L * 0.5;
+    }
+    x = clamp(x, 8, this.W - 8);
+    y = clamp(y, 4, this.H - 2);
     this.loose.push({
       id: this.nextPropId++,
       kind,
@@ -979,10 +1701,32 @@ export class World {
     });
   }
 
+  /** Highest snow surface at x that a falling sample point at `bottom` has reached / entered. */
+  private snowHitAt(x: number, bottom: number): { y: number; pile: Pile } | null {
+    let best: { y: number; pile: Pile } | null = null;
+    for (const p of this.pilesOrder) {
+      if (x < p.x0 || x > p.x0 + p.w) continue;
+      const sy = pileSurfaceY(p, clamp(x, p.x0 + 0.01, p.x0 + p.w - 0.01));
+      if (bottom >= sy && (!best || sy < best.y)) best = { y: sy, pile: p };
+    }
+    if (!best) {
+      const g = this.ground;
+      if (x >= g.x0 && x <= g.x0 + g.w) {
+        const sy = pileSurfaceY(g, clamp(x, g.x0 + 0.01, g.x0 + g.w - 0.01));
+        if (bottom >= sy) best = { y: sy, pile: g };
+      }
+    }
+    return best;
+  }
+
   /** Free-fall + landing physics for dropped props. They fall with gravity and settle on the snow. */
   private stepLoose(dt: number): void {
     if (!this.loose.length) return;
     for (const l of this.loose) {
+      const isTrunk = l.kind === "twig" && Math.abs(l.seed - TRUNK_TWIG_SEED) < 0.01;
+      const L = PROP_SIZE.twigLen * l.scale;
+      // for the trunk, l.y is the geometric centre and this is how far the centre sits above the snow
+      const lift = isTrunk ? 8.2 * (L / TRUNK_TWIG_LEN) : 0;
       if (l.resting) {
         // the snow under a resting item may be rolled away: then it loses support and falls to the new ground.
         // (snow piling UP over the item never moves it — it just gets buried where it lies)
@@ -992,14 +1736,14 @@ export class World {
           if (!p) drop = true;
           else if (l.x >= p.x0 && l.x <= p.x0 + p.w) {
             const surf = pileSurfaceY(p, clamp(l.x, p.x0 + 0.01, p.x0 + p.w - 0.01));
-            if (surf > l.y + 1.5) drop = true;
+            if (surf - lift > l.y + 1.5) drop = true;
           } else {
             const spot = this.restSpot(l.x, l.y);
-            if (spot.y > l.y + 1.5) drop = true;
+            if (spot.y - lift > l.y + 1.5) drop = true;
           }
         } else {
           const spot = this.restSpot(l.x, l.y);
-          if (spot.y > l.y + 1.5) drop = true;
+          if (spot.y - lift > l.y + 1.5) drop = true;
         }
         if (drop) {
           l.resting = false;
@@ -1007,7 +1751,7 @@ export class World {
           l.vx = 0;
           l.vy = 0;
           l.vrot = 0;
-          l.rot = PROP_REST_ROT[l.kind];
+          if (!isTrunk) l.rot = PROP_REST_ROT[l.kind];
         }
         continue;
       }
@@ -1024,6 +1768,52 @@ export class World {
       }
       l.y += l.vy * dt;
       l.rot += l.vrot * dt;
+
+      if (isTrunk) {
+        // A tumbling trunk touches the snow with whichever part gets there first (root flare, shaft
+        // or slim tip). Once any sampled part reaches the snow it settles flat on that surface at
+        // the very same x — it never slides itself sideways just because it stopped tumbling.
+        let landed: { y: number; pile: Pile } | null = null;
+        if (l.vy >= 0) {
+          const sc = L / TRUNK_TWIG_LEN;
+          const dx = Math.cos(l.rot);
+          const dy = Math.sin(l.rot);
+          const thickV = Math.abs(Math.cos(l.rot));
+          for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+            const along = (t - 0.5) * L;
+            const sx = clamp(l.x + dx * along, 4, this.W - 4);
+            const sy = l.y + dy * along;
+            const thick = (14.5 * (1 - t) + 1.9 * t) * sc;
+            const bottom = sy + thick * thickV;
+            const h = this.snowHitAt(sx, bottom);
+            if (h && (!landed || h.y < landed.y)) landed = h;
+          }
+        }
+        if (landed) {
+          const pile = landed.pile;
+          const cx = clamp(l.x, 8, Math.max(8, this.W - 8));
+          l.x = cx;
+          let surf: number;
+          let pileId: string;
+          if (cx >= pile.x0 && cx <= pile.x0 + pile.w) {
+            surf = pileSurfaceY(pile, clamp(cx, pile.x0 + 0.01, pile.x0 + pile.w - 0.01));
+            pileId = pile.id;
+          } else {
+            const spot = this.restSpot(cx, l.y);
+            surf = spot.y;
+            pileId = spot.pile;
+          }
+          l.y = surf - lift;
+          l.vx = 0;
+          l.vy = 0;
+          l.vrot = 0;
+          l.rot = this.trunkRestAngle(pileId, l.x);
+          l.resting = true;
+          l.pile = pileId;
+        }
+        continue;
+      }
+
       const spot = this.restSpot(l.x, l.y);
       if (l.vy >= 0 && l.y >= spot.y) {
         l.x = spot.x;
@@ -1140,6 +1930,7 @@ export class World {
       rad: 0,
       occl: null,
       occlBot: null,
+      frontOccluders: [],
     };
   }
 
@@ -1169,6 +1960,8 @@ export class World {
     }
     this.ground.topY = this.groundTop;
     this.ensureFlakes(true);
+    this.ensureTreesPlaced();
+    this.ensureSlingshotsPlaced();
   }
 
   setGround(top: number, taskbar: boolean): void {
@@ -1184,9 +1977,13 @@ export class World {
   /** Apply a fresh window snapshot from the Rust side (logical CSS pixels, front -> back). */
   applySnapshot(s: Snapshot): void {
     this.setGround(s.groundTop, s.taskbar);
+    this.ensureTreesPlaced();
+    this.ensureSlingshotsPlaced();
     // front windows cover the desktop: snow, balls and props are clipped out of these rects
     const occ = s.occluders ?? [];
-    this.occluders = occ.slice(0, MAX_OCCLUDERS).map((w) => ({ l: w.l, t: w.t, r: w.r, b: w.b }));
+    this.occluders = occ
+      .slice(0, MAX_OCCLUDERS)
+      .map((w) => ({ id: w.id, l: w.l, t: w.t, r: w.r, b: w.b, rad: w.rad ?? 0 }));
     // ground (taskbar) snow is only visible on the desktop: hide it behind every window / popup rect
     const gp = this.ground;
     if (gp && gp.cols > 1 && gp.w > 1) {
@@ -1256,22 +2053,36 @@ export class World {
     arr.push(this.ground);
     this.pilesOrder = arr;
 
-    // Occlusion: a window in front hides the snow pile and light string of every window behind it.
-    // For each pile column keep the top-most cover line (smallest y) of all front-most windows
-    // whose rect spans that column. Ground pile stays visible (nothing can cover the taskbar).
-    const nWin = arr.length - 1;
-    for (let i = 0; i < nWin; i++) {
-      const p = arr[i];
+    // Front occluders for each pile, in exact front-to-back order. Every visible window/dialog/popup
+    // before the pile's own HWND hides it; desktop icons and ground snow sit behind all of them.
+    const occRank = new Map<string, number>();
+    this.occluders.forEach((o, i) => {
+      if (o.id && !occRank.has(o.id)) occRank.set(o.id, i);
+    });
+    for (const p of arr) {
+      if (p.isGround) {
+        p.frontOccluders = this.occluders;
+      } else {
+        const rank = occRank.get(p.id);
+        p.frontOccluders = rank === undefined
+          ? this.occluders.filter((o) => o.id !== p.id)
+          : this.occluders.slice(0, rank);
+      }
+    }
+
+    // Per-column cover line (kept for snowfall blocking): use the full front occluder list so
+    // dialogs/popups count too, not only other app windows.
+    for (const p of arr) {
+      if (p.isGround) continue;
       if (!p.occl || p.occl.length !== p.cols) p.occl = new Float32Array(p.cols);
       p.occl.fill(Infinity);
-      for (let j = 0; j < i; j++) {
-        const f = arr[j];
-        const fx0 = f.x0;
-        const fx1 = f.x0 + f.w;
-        const c0 = Math.max(0, Math.ceil((fx0 - p.x0) / p.colW));
-        const c1 = Math.min(p.cols - 1, Math.floor((fx1 - p.x0) / p.colW));
+      for (const f of p.frontOccluders ?? []) {
+        if (f.b <= p.topY - p.maxH - 2) continue; // window sits completely above this pile
+        if (f.r <= p.x0 || f.l >= p.x0 + p.w) continue;
+        const c0 = Math.max(0, Math.ceil((f.l - p.x0) / p.colW));
+        const c1 = Math.min(p.cols - 1, Math.floor((f.r - p.x0) / p.colW));
         for (let c = c0; c <= c1; c++) {
-          if (f.topY < p.occl[c]) p.occl[c] = f.topY;
+          if (f.t < p.occl[c]) p.occl[c] = f.t;
         }
       }
     }
@@ -1397,8 +2208,17 @@ export class World {
     this.heldScale = 1;
     this.heldRot = 0;
     this.heldSeed = 1;
+    this.swingT = 0;
+    for (const s of this.slingshots) {
+      s.loadedBallId = null;
+      s.pulling = false;
+      s.pullDX = 0;
+      s.pullDY = 0;
+      s.dragging = false;
+    }
     this.stock = { ...START_STOCK };
     this.coalHeap = makeCoalHeap();
+    this.bareTree = makeBareTree();
     this.propMenu = null;
     this.suppressRoll = false;
     this.rollBall = null;
@@ -1469,7 +2289,7 @@ export class World {
     if (mx < 0) return null;
     for (let i = this.balls.length - 1; i >= 0; i--) {
       const b = this.balls[i];
-      if (!b.alive || b.held) continue;
+      if (!b.alive || b.held || this.isBallLoaded(b)) continue;
       const dx = mx - b.x;
       const dy = my - b.y;
       const rr = b.r + Cfg.grabPad;
@@ -1578,6 +2398,8 @@ export class World {
       bb.maxLife = bb.life;
       this.bursts.push(bb);
     }
+    const members = this.chainOf(root);
+    this.knockOffProps(members, root.vx * 0.35, -70);
     this.freeSubtree(root, 0, 0);
   }
 
@@ -1671,6 +2493,573 @@ export class World {
 
   // -------------------------------------------------------------------- input
 
+  /** Physical shape used for collisions of a decoration stuck on a snowball. */
+  private placedPropShape(p: PlacedProp, b: Ball): { ax: number; ay: number; bx: number; by: number; rr: number } {
+    const s = p.scale;
+    const ax = b.x + p.u * b.r;
+    const ay = b.y + p.v * b.r;
+    if (p.kind === "coal") return { ax, ay, bx: ax, by: ay, rr: PROP_SIZE.coal * s * 1.16 };
+    if (p.kind === "scarf") {
+      const R = PROP_SIZE.scarfR * s;
+      return { ax, ay, bx: ax, by: ay, rr: R * 0.95 };
+    }
+    const dx = Math.cos(p.rot);
+    const dy = Math.sin(p.rot);
+    const L = (p.kind === "twig" ? PROP_SIZE.twigLen : PROP_SIZE.carrotLen) * s;
+    const isTrunk = p.kind === "twig" && Math.abs(p.seed - TRUNK_TWIG_SEED) < 0.01;
+    const rr = p.kind === "twig"
+      ? (isTrunk ? 6.5 * (L / TRUNK_TWIG_LEN) + 2 : 4 * s + 2)
+      : PROP_SIZE.carrotLen * 0.22 * s + 2;
+    return { ax, ay, bx: ax + dx * L, by: ay + dy * L, rr };
+  }
+
+  /** Physical shape used for collisions of a loose / falling decoration. */
+  private loosePropShape(l: LooseProp): { ax: number; ay: number; bx: number; by: number; rr: number } {
+    const s = l.scale;
+    if (l.kind === "coal") {
+      const cy = l.resting ? l.y - 6 * s : l.y;
+      return { ax: l.x, ay: cy, bx: l.x, by: cy, rr: PROP_SIZE.coal * s * 1.16 };
+    }
+    if (l.kind === "scarf") {
+      const R = PROP_SIZE.scarfR * s;
+      const cy = l.resting ? l.y - R : l.y;
+      return { ax: l.x, ay: cy, bx: l.x, by: cy, rr: R * 0.95 };
+    }
+    if (l.kind === "twig" && Math.abs(l.seed - TRUNK_TWIG_SEED) < 0.01) {
+      // trunk: (x, y) is the geometric centre both in flight and at rest
+      const L = PROP_SIZE.twigLen * s;
+      const dx = Math.cos(l.rot);
+      const dy = Math.sin(l.rot);
+      const half = L * 0.5;
+      return {
+        ax: l.x - dx * half,
+        ay: l.y - dy * half,
+        bx: l.x + dx * half,
+        by: l.y + dy * half,
+        rr: 6.5 * (L / TRUNK_TWIG_LEN) + 2,
+      };
+    }
+    const ang = l.resting ? PROP_REST_ROT[l.kind] : l.rot;
+    const dx = Math.cos(ang);
+    const dy = Math.sin(ang);
+    const L = (l.kind === "twig" ? PROP_SIZE.twigLen : PROP_SIZE.carrotLen) * s;
+    let bx = l.x;
+    let by = l.y;
+    if (l.resting) {
+      bx = l.x - dx * L * 0.5;
+      const lift = l.kind === "twig" ? 3 * s : 4 * s;
+      by = l.y - lift - dy * L * 0.5;
+    }
+    const rr = l.kind === "twig" ? 3.5 * s + 2 : PROP_SIZE.carrotLen * 0.22 * s + 2;
+    return { ax: bx, ay: by, bx: bx + dx * L, by: by + dy * L, rr };
+  }
+
+  /** Local coordinates of a screen point relative to a base point tilted by `ang` (inverse of translate+rotate). */
+  private tiltLocal(ang: number, dx: number, dy: number): { u: number; v: number } {
+    const c = Math.cos(ang);
+    const s = Math.sin(ang);
+    return { u: dx * c + dy * s, v: -dx * s + dy * c };
+  }
+
+  private treeHitByCircle(t: ChristmasTree, bx: number, by: number, br: number): boolean {
+    const lp = this.tiltLocal(t.tilt || 0, bx - t.x, by - t.y);
+    const up = -lp.v;
+    const ax = Math.abs(lp.u);
+    if (up < -14 - br || up > 218 + br) return false;
+    const halfW = up < 30 ? 17 : up < 72 ? 36 : 58;
+    return ax <= halfW + br * 0.6;
+  }
+
+  private slingHitByCircle(s: Slingshot, bx: number, by: number, br: number): boolean {
+    const lp = this.tiltLocal(s.tilt || 0, bx - s.x, by - s.y);
+    const up = -lp.v;
+    const ax = Math.abs(lp.u);
+    if (up < -10 - br || up > 104 + br) return false;
+    const halfW = up < 30 ? 14 : up < 58 ? 28 : 36;
+    return ax <= halfW + br * 0.5;
+  }
+
+  private supplyItem(kind: PropKind): SupplyItem | null {
+    return this.supplyItems().find((it) => it.kind === kind) ?? null;
+  }
+
+  /** Can this supply pile currently be seen/reached (not buried under fresh snow)? */
+  private supplyExposed(kind: PropKind, item: SupplyItem): boolean {
+    return this.supplySnowSurf(kind) >= item.y - 6;
+  }
+
+  /** Knock one coal lump out of the bottom-right heap into a free-flying loose coal. */
+  private knockCoalLump(index: number, dirX: number, dirY: number, power: number): void {
+    const item = this.supplyItem("coal");
+    const lump = this.coalHeap[index];
+    if (!item || !lump) return;
+    const wx = item.x + lump.dx;
+    const wy = item.y + lump.dy;
+    this.coalHeap.splice(index, 1);
+    for (const k of this.coalHeap) k.sleep = 0;
+    this.stock.coal = Math.max(0, this.stock.coal - 1);
+    const sp = clamp(power * 0.7, 180, 820);
+    this.loose.push({
+      id: this.nextPropId++,
+      kind: "coal",
+      x: clamp(wx, 8, Math.max(8, this.W - 8)),
+      y: clamp(wy, 4, Math.max(4, this.H - 2)),
+      seed: lump.seed,
+      scale: lump.r / PROP_SIZE.coal,
+      vx: clamp(dirX * sp + (Math.random() - 0.5) * 90, -850, 850),
+      vy: clamp(Math.min(dirY * sp * 0.45, 0) - 140 - Math.random() * 90, -800, 80),
+      rot: lump.rot,
+      vrot: (Math.random() - 0.5) * 9,
+      resting: false,
+      pile: null,
+    });
+  }
+
+  /** Knock the folded scarf pile out of its supply slot as a loose scarf. */
+  private knockSupplyScarf(dirX: number, dirY: number, power: number): boolean {
+    const item = this.supplyItem("scarf");
+    if (!item || !this.supplyExposed("scarf", item)) return false;
+    this.stock.scarf = Math.max(0, this.stock.scarf - 1);
+    const sp = clamp(power * 0.55, 150, 680);
+    this.loose.push({
+      id: this.nextPropId++,
+      kind: "scarf",
+      x: clamp(item.x, 8, Math.max(8, this.W - 8)),
+      y: clamp(item.y + 12, 4, Math.max(4, this.H - 2)),
+      seed: SUPPLY_SEED.scarf,
+      scale: 1,
+      vx: clamp(dirX * sp, -720, 720),
+      vy: clamp(Math.min(dirY * sp * 0.45, 0) - 180 - Math.random() * 80, -720, 0),
+      rot: (Math.random() - 0.5) * 0.7,
+      vrot: (Math.random() < 0.5 ? -1 : 1) * (2 + Math.random() * 3.5),
+      resting: false,
+      pile: null,
+    });
+    return true;
+  }
+
+  /** Pull the planted carrot out of the ground and send it tumbling as a loose carrot. */
+  private knockSupplyCarrot(dirX: number, dirY: number, power: number): boolean {
+    const item = this.supplyItem("carrot");
+    if (!item || !this.supplyExposed("carrot", item)) return false;
+    this.stock.carrot = Math.max(0, this.stock.carrot - 1);
+    const sp = clamp(power * 0.65, 180, 740);
+    this.loose.push({
+      id: this.nextPropId++,
+      kind: "carrot",
+      x: clamp(item.x, 8, Math.max(8, this.W - 8)),
+      y: clamp(item.y - 4, 4, Math.max(4, this.H - 2)),
+      seed: SUPPLY_SEED.carrot,
+      scale: 1,
+      vx: clamp(dirX * sp, -760, 760),
+      vy: clamp(Math.min(dirY * sp * 0.45, 0) - 220 - Math.random() * 110, -780, 0),
+      rot: PROP_DEFAULT_ROT.carrot + (Math.random() - 0.5) * 0.7,
+      vrot: (Math.random() - 0.5) * 9,
+      resting: false,
+      pile: null,
+    });
+    return true;
+  }
+
+  private hitChristmasTree(t: ChristmasTree, dirX: number, power: number, px: number, py: number, useCd = true): void {
+    if (useCd && t.hitCd > 0) return;
+    t.hitCd = 0.16;
+    const kick = clamp(power / 200, 0.4, 6.2);
+    t.tiltV += dirX * kick;
+    if (kick > 0.9) this.snowPuff(px, py, 4, 0.55);
+  }
+
+  private hitSlingshot(s: Slingshot, dirX: number, power: number, useCd = true): void {
+    if (useCd && s.hitCd > 0) return;
+    s.hitCd = 0.16;
+    const kick = clamp(power / 220, 0.4, 5.8);
+    s.tiltV += dirX * kick;
+    // a loaded snowball gets knocked out of the pouch
+    const lb = this.slingBall(s);
+    if (lb) {
+      s.loadedBallId = null;
+      s.pulling = false;
+      s.pullDX = 0;
+      s.pullDY = 0;
+      const sp = clamp(power * 0.55, 180, 680);
+      lb.held = false;
+      lb.resting = false;
+      lb.vx = dirX * sp;
+      lb.vy = -sp * 0.45 - 40;
+      lb.fallPeak = lb.y + lb.r;
+    }
+    this.snowPuff(s.x, s.y - 52, 4, 0.55);
+  }
+
+  private hitBareTree(px: number, py: number, power: number): void {
+    if (this.bareTree.shake < 0.35) this.snowPuff(px, py, 4, 0.5);
+    this.bareTree.shake = 1;
+    void power;
+  }
+
+  /**
+   * Moving snowball vs the initial-state objects: coal heap, folded scarf, planted carrot,
+   * Christmas trees, slingshots and the leafless tree. They react physically instead of being ignored.
+   */
+  private collideBallWithWorld(b: Ball, vx: number, vy: number): void {
+    const sp = Math.hypot(vx, vy);
+    if (sp < 55) return;
+    const ux = vx / sp;
+    const uy = vy / sp;
+
+    // coal heap: visible lumps touched by the snowball pop out as loose coals
+    const coalItem = this.supplyItem("coal");
+    if (coalItem) {
+      const surf = this.supplySnowSurf("coal");
+      for (let i = this.coalHeap.length - 1; i >= 0; i--) {
+        const k = this.coalHeap[i];
+        if (coalItem.y + k.dy - k.r >= surf - 0.5) continue;
+        const lx = coalItem.x + k.dx;
+        const ly = coalItem.y + k.dy;
+        const rr = k.r * COAL_VISUAL_R + b.r + 2;
+        const dx = b.x - lx;
+        const dy = b.y - ly;
+        if (dx * dx + dy * dy <= rr * rr) this.knockCoalLump(i, ux, uy, sp);
+      }
+    }
+
+    // folded scarf lying on the snow
+    const scarfItem = this.supplyItem("scarf");
+    if (scarfItem && this.supplyExposed("scarf", scarfItem)) {
+      const dx = b.x - scarfItem.x;
+      const dy = b.y - (scarfItem.y + 12);
+      const rr = b.r + PROP_SIZE.scarfR * 0.95 + 2;
+      if (dx * dx + dy * dy <= rr * rr) this.knockSupplyScarf(ux, uy, sp);
+    }
+
+    // planted carrot: only leaves + crown peek out, a hit uproots it
+    const carrotItem = this.supplyItem("carrot");
+    if (carrotItem && this.supplyExposed("carrot", carrotItem)) {
+      const dx = b.x - carrotItem.x;
+      const dy = b.y - (carrotItem.y - 8);
+      const rr = b.r + 19;
+      if (dx * dx + dy * dy <= rr * rr) this.knockSupplyCarrot(ux, uy, sp);
+    }
+
+    // Christmas trees
+    for (const t of this.christmasTrees) {
+      if (!t.init || t.dragging) continue;
+      if (this.treeHitByCircle(t, b.x, b.y, b.r)) {
+        this.hitChristmasTree(t, ux >= 0 ? 1 : -1, sp, b.x, b.y);
+      }
+    }
+
+    // slingshots
+    for (const s of this.slingshots) {
+      if (!s.init || s.dragging) continue;
+      if (this.slingHitByCircle(s, b.x, b.y, b.r)) {
+        this.hitSlingshot(s, ux >= 0 ? 1 : -1, sp);
+      }
+    }
+
+    // leafless tree: shake when struck
+    const bp = this.bareTreePos();
+    if (bp && Math.abs(b.x - bp.x) <= 26 + b.r && b.y <= bp.y + 8 + b.r && b.y >= bp.y - 122 - b.r) {
+      this.hitBareTree(b.x, b.y, sp);
+    }
+  }
+
+  /** Trunk swing vs the initial-state objects (coal heap, scarf, carrot, trees, slingshots, bare tree). */
+  private swingHitWorld(mx: number, my: number, dir: number, reach: number): void {
+    const power = 1350;
+
+    const coalItem = this.supplyItem("coal");
+    if (coalItem) {
+      const surf = this.supplySnowSurf("coal");
+      for (let i = this.coalHeap.length - 1; i >= 0; i--) {
+        const k = this.coalHeap[i];
+        if (coalItem.y + k.dy - k.r >= surf - 0.5) continue;
+        const lx = coalItem.x + k.dx;
+        const ly = coalItem.y + k.dy;
+        if (Math.hypot(lx - mx, ly - my) <= reach + k.r * 1.2) {
+          this.knockCoalLump(i, dir, -0.35, power);
+        }
+      }
+    }
+
+    const scarfItem = this.supplyItem("scarf");
+    if (scarfItem && this.supplyExposed("scarf", scarfItem)) {
+      if (Math.hypot(scarfItem.x - mx, scarfItem.y + 12 - my) <= reach + 18) {
+        this.knockSupplyScarf(dir, -0.35, power);
+      }
+    }
+
+    const carrotItem = this.supplyItem("carrot");
+    if (carrotItem && this.supplyExposed("carrot", carrotItem)) {
+      if (Math.hypot(carrotItem.x - mx, carrotItem.y - 8 - my) <= reach + 20) {
+        this.knockSupplyCarrot(dir, -0.35, power);
+      }
+    }
+
+    for (const t of this.christmasTrees) {
+      if (!t.init || t.dragging) continue;
+      if (this.treeHitByCircle(t, mx, my, Math.max(34, reach * 0.26))) {
+        this.hitChristmasTree(t, dir, power, t.x, t.y - 90, false);
+      }
+    }
+    for (const s of this.slingshots) {
+      if (!s.init || s.dragging) continue;
+      if (this.slingHitByCircle(s, mx, my, Math.max(30, reach * 0.24))) {
+        this.hitSlingshot(s, dir, power, false);
+      }
+    }
+    const bp = this.bareTreePos();
+    if (bp) {
+      const pad = Math.max(30, reach * 0.25);
+      if (Math.abs(mx - bp.x) <= 26 + pad && my <= bp.y + 8 + pad && my >= bp.y - 122 - pad) {
+        this.hitBareTree(bp.x, bp.y - 70, power);
+      }
+    }
+  }
+
+  /** Integrate the rock/fall motion of hit trees & slingshots (calmly springs back if only grazed). */
+  private stepHittables(dt: number): void {
+    const stepOne = (o: { tilt: number; tiltV: number; hitCd: number }): void => {
+      if (o.hitCd > 0) o.hitCd = Math.max(0, o.hitCd - dt);
+      if (Math.abs(o.tilt) < 0.0001 && Math.abs(o.tiltV) < 0.0001) return;
+      if (Math.abs(o.tilt) > 0.32) {
+        // past the tipping point: topple outward and come to rest lying down
+        const sgn = o.tilt >= 0 ? 1 : -1;
+        o.tiltV += sgn * 11 * dt;
+      } else {
+        // small wobble: spring back upright
+        o.tiltV -= o.tilt * 42 * dt;
+        o.tiltV *= Math.max(0, 1 - 2.8 * dt);
+      }
+      o.tilt += o.tiltV * dt;
+      const lim = 1.46;
+      if (o.tilt > lim) {
+        o.tilt = lim;
+        o.tiltV = 0;
+      } else if (o.tilt < -lim) {
+        o.tilt = -lim;
+        o.tiltV = 0;
+      }
+      if (Math.abs(o.tilt) < 0.003 && Math.abs(o.tiltV) < 0.03) {
+        o.tilt = 0;
+        o.tiltV = 0;
+      }
+    };
+    for (const t of this.christmasTrees) if (t.init && !t.dragging) stepOne(t);
+    for (const s of this.slingshots) if (s.init && !s.dragging) stepOne(s);
+  }
+
+  /**
+   * A moving snowball (thrown, rolling, sliding or dragged) bumps into decorations:
+   * decorations stuck on other snowballs are knocked off, loose ones are sent tumbling.
+   * Decorations on the same stack stay put.
+   */
+  private collideBallWithProps(b: Ball, vx: number, vy: number): void {
+    const sp = Math.hypot(vx, vy);
+    if (sp < 55) return;
+    const ux = vx / sp;
+    const uy = vy / sp;
+    const bRoot = this.rootOf(b);
+
+    // loose decorations lying on the snow or tumbling through the air
+    const looseCount = this.loose.length;
+    for (let i = 0; i < looseCount; i++) {
+      const l = this.loose[i];
+      const sh = this.loosePropShape(l);
+      const d = World.segDist(b.x, b.y, sh.ax, sh.ay, sh.bx, sh.by);
+      if (d > b.r + sh.rr + 2) continue;
+      const cx = (sh.ax + sh.bx) * 0.5;
+      const cy = (sh.ay + sh.by) * 0.5;
+      let dx = cx - b.x;
+      let dy = cy - b.y;
+      let len = Math.hypot(dx, dy);
+      if (len < 0.001) {
+        dx = ux;
+        dy = uy;
+        len = 1;
+      }
+      const nx = dx / len;
+      const ny = dy / len;
+      const kick = clamp(110 + sp * 0.5, 160, 850);
+      l.vx = clamp(ux * kick * 0.75 + nx * kick * 0.35, -900, 900);
+      l.vy = clamp(Math.min(uy * kick * 0.4, 0) + Math.min(ny, 0) * kick * 0.25 - 130 - Math.random() * 70, -800, 100);
+      l.resting = false;
+      l.pile = null;
+      l.vrot = clamp(l.vrot + (Math.random() - 0.5) * 6 + nx * 2.5, -10, 10);
+      const push = Math.min(18, Math.max(0, b.r + sh.rr - d) + 2);
+      l.x = clamp(l.x + nx * push, 8, Math.max(8, this.W - 8));
+      l.y = clamp(l.y + ny * Math.min(push, 10), 4, Math.max(4, this.H - 2));
+      this.snowPuff(sh.ax, sh.ay, 3, 0.45);
+    }
+
+    // decorations stuck on other snowballs
+    for (let i = this.props.length - 1; i >= 0; i--) {
+      const p = this.props[i];
+      if (p.ballId === b.id) continue;
+      const pb = this.ballById(p.ballId);
+      if (!pb) continue;
+      if (this.rootOf(pb) === bRoot) continue;
+      const sh = this.placedPropShape(p, pb);
+      const d = World.segDist(b.x, b.y, sh.ax, sh.ay, sh.bx, sh.by);
+      if (d > b.r + sh.rr) continue;
+      const cx = (sh.ax + sh.bx) * 0.5;
+      const cy = (sh.ay + sh.by) * 0.5;
+      let dx = cx - b.x;
+      let dy = cy - b.y;
+      let len = Math.hypot(dx, dy);
+      if (len < 0.001) {
+        dx = ux;
+        dy = uy;
+        len = 1;
+      }
+      const kick = clamp(140 + sp * 0.55, 180, 900);
+      const pos = this.loosePosFromPlaced(p, pb);
+      this.props.splice(i, 1);
+      this.loose.push({
+        id: this.nextPropId++,
+        kind: p.kind,
+        x: clamp(pos.x, 8, Math.max(8, this.W - 8)),
+        y: clamp(pos.y, 4, Math.max(4, this.H - 2)),
+        seed: p.seed,
+        scale: p.scale,
+        vx: clamp(ux * kick + (dx / len) * 90, -800, 800),
+        vy: clamp(uy * kick * 0.55 + (dy / len) * 60 - 130 - Math.random() * 80, -750, 200),
+        rot: p.rot,
+        vrot: (Math.random() - 0.5) * 8,
+        resting: false,
+        pile: null,
+      });
+      this.snowPuff(sh.ax, sh.ay, 4, 0.55);
+    }
+
+    // initial-state objects (coal heap, scarf, planted carrot, trees, slingshots)
+    this.collideBallWithWorld(b, vx, vy);
+  }
+
+  /**
+   * Right-click while the uprooted trunk is in hand: swing it like a baseball bat.
+   * Every snowball (or stack), held decoration and loose prop within the bat's reach is hit and launched.
+   */
+  private swingTrunk(mx: number, my: number): void {
+    if (this.heldProp !== "twig" || Math.abs(this.heldSeed - TRUNK_TWIG_SEED) >= 0.01) return;
+    const L = PROP_SIZE.twigLen * this.heldScale;
+    const reach = Math.max(L, 96) * 1.05 + 34;
+
+    // balls / stacks in range decide the swing direction if the trunk is held nearly vertical
+    const targets: Ball[] = [];
+    for (const b of this.balls) {
+      if (!b.alive || b.stuckTo || b.held || this.isBallLoaded(b)) continue;
+      const chain = this.chainOf(b);
+      const near = chain.some((c) => !c.held && Math.hypot(c.x - mx, c.y - my) <= reach + c.r * 0.55);
+      if (near) targets.push(b);
+    }
+    // The root stays put under the cursor; whichever way the treetop currently points decides the
+    // swing: tip on the right -> sweep to the right, tip on the left -> sweep to the left.
+    const tipX = Math.cos(this.heldRot);
+    let dir = tipX >= 0 ? 1 : -1;
+    if (Math.abs(tipX) < 0.22) {
+      // nearly vertical trunk: only then use the nearest snowball's side as a tie-breaker
+      let sideScore = Infinity;
+      let sideDx: number | null = null;
+      for (const root of targets) {
+        for (const c of this.chainOf(root)) {
+          if (c.held) continue;
+          const d = Math.hypot(c.x - mx, c.y - my);
+          if (d > reach + c.r * 0.55) continue;
+          const score = d - c.r * 0.55;
+          if (score < sideScore) {
+            sideScore = score;
+            sideDx = c.x - mx;
+          }
+        }
+      }
+      if (sideDx !== null && Math.abs(sideDx) > 3) dir = sideDx < 0 ? -1 : 1;
+      else dir = Math.sin(this.heldRot) >= 0 ? 1 : -1;
+    }
+    this.swingDir = dir;
+    this.swingStartRot = this.heldRot;
+    this.swingT = this.swingDur = Cfg.batSwingDur;
+
+    const launchLoose = (l: LooseProp, px: number, py: number): void => {
+      const weightK = clamp(1 / Math.sqrt(Math.max(0.5, l.scale)), 0.6, 1.3);
+      const sp = 760 * weightK * (0.9 + Math.random() * 0.2);
+      l.vx = dir * sp;
+      l.vy = -sp * 0.55 - 60 - Math.random() * 60;
+      l.resting = false;
+      l.pile = null;
+      l.vrot = (Math.random() < 0.5 ? -1 : 1) * (4 + Math.random() * 5);
+      this.snowPuff(px, py, 5, 0.7);
+    };
+
+    // 1) loose props already lying on the snow / flying through the air
+    const looseCount = this.loose.length;
+    for (let i = 0; i < looseCount; i++) {
+      const l = this.loose[i];
+      const sh = this.loosePropShape(l);
+      if (World.segDist(mx, my, sh.ax, sh.ay, sh.bx, sh.by) <= reach + sh.rr) {
+        launchLoose(l, (sh.ax + sh.bx) * 0.5, (sh.ay + sh.by) * 0.5);
+      }
+    }
+
+    // 2) decorations stuck on snowballs: those on hit stacks or touching the bat come off too
+    const targetIds = new Set<number>();
+    for (const root of targets) for (const c of this.chainOf(root)) targetIds.add(c.id);
+    const kept: PlacedProp[] = [];
+    for (const p of this.props) {
+      const pb = this.ballById(p.ballId);
+      if (!pb) {
+        kept.push(p);
+        continue;
+      }
+      const sh = this.placedPropShape(p, pb);
+      const hit = targetIds.has(pb.id) || World.segDist(mx, my, sh.ax, sh.ay, sh.bx, sh.by) <= reach + sh.rr;
+      if (!hit) {
+        kept.push(p);
+        continue;
+      }
+      const pos = this.loosePosFromPlaced(p, pb);
+      const nl: LooseProp = {
+        id: this.nextPropId++,
+        kind: p.kind,
+        x: clamp(pos.x, 8, Math.max(8, this.W - 8)),
+        y: clamp(pos.y, 4, Math.max(4, this.H - 2)),
+        seed: p.seed,
+        scale: p.scale,
+        vx: 0,
+        vy: 0,
+        rot: p.rot,
+        vrot: 0,
+        resting: false,
+        pile: null,
+      };
+      launchLoose(nl, sh.ax, sh.ay);
+      this.loose.push(nl);
+    }
+    this.props = kept;
+
+    // 3) snowballs / whole stacks in reach
+    for (const root of targets) {
+      const chain = this.chainOf(root);
+      this.freeSubtree(root, 0, 0);
+      chain.forEach((c, i) => {
+        const sizeK = clamp(
+          Math.pow(Cfg.throwRefR / Math.max(1, c.r), Cfg.batMass),
+          Cfg.batMinFactor,
+          Cfg.batMaxFactor,
+        );
+        const sp = Cfg.batHitPower * sizeK;
+        c.vx = dir * sp * (0.94 + Math.random() * 0.1);
+        c.vy = -sp * Cfg.batHitLift - 40 - i * 22;
+        c.resting = false;
+        c.fallPeak = c.y + c.r;
+      });
+      this.snowPuff(root.x, root.y, 7, 0.9);
+    }
+
+    // 4) initial-state objects in reach (coal heap, scarf, carrot, trees, slingshots, bare tree)
+    this.swingHitWorld(mx, my, dir, reach);
+  }
+
   private stepDrag(dt: number, mx: number, my: number, down: boolean): void {
     const pressed = down && !this.prevDown;
     const released = !down && this.prevDown;
@@ -1694,7 +3083,60 @@ export class World {
         const rot = this.heldRot;
         const sd = this.heldSeed;
         this.heldProp = null;
+        this.swingT = 0;
         this.placeProp(kind, mx, my, sc, rot, sd);
+      }
+      return;
+    }
+
+    // dragging a slingshot itself anywhere on the screen
+    const draggedSling = this.slingshots.find((s) => s.dragging);
+    if (draggedSling) {
+      if (!down) {
+        for (const s of this.slingshots) {
+          if (!s.dragging) continue;
+          s.dragging = false;
+          this.clampSlingshot(s);
+        }
+      } else {
+        draggedSling.x = mx - draggedSling.grabXFrame;
+        draggedSling.y = my - draggedSling.grabYFrame;
+        this.clampSlingshot(draggedSling);
+      }
+      return;
+    }
+
+    // drawing a slingshot back: the loaded ball follows the cursor until release
+    const drawingSling = this.slingshots.find((s) => s.pulling);
+    if (drawingSling) {
+      const sb = this.slingBall(drawingSling);
+      if (!sb) {
+        drawingSling.pulling = false;
+        drawingSling.loadedBallId = null;
+        return;
+      }
+      if (!down) {
+        this.releaseSlingshot(drawingSling, sb);
+      } else {
+        this.aimSlingshot(drawingSling, sb, mx, my);
+      }
+      return;
+    }
+
+    // dragging a Christmas tree: it follows the cursor freely until the button is released,
+// then snaps back down onto the taskbar edge
+    const draggedTree = this.christmasTrees.find((t) => t.dragging);
+    if (draggedTree) {
+      if (!down) {
+        for (const t of this.christmasTrees) {
+          if (!t.dragging) continue;
+          t.dragging = false;
+          t.x = clamp(t.x, 58, Math.max(58, this.W - 58));
+          t.y = this.treeBottomY();
+        }
+      } else {
+        draggedTree.x = clamp(mx - draggedTree.grabX, 58, Math.max(58, this.W - 58));
+        draggedTree.y = clamp(my - draggedTree.grabY, 34, Math.max(34, this.H - 4));
       }
       return;
     }
@@ -1711,7 +3153,46 @@ export class World {
         this.heldSeed = pp.seed;
         return;
       }
-      // 2) take a fresh item from the bottom-right supplies (this consumes one from the pile)
+      // 1b) a snowball loaded on a slingshot can be grabbed to draw the bands back
+      const sling = this.slingshotPullTargetAt(mx, my);
+      if (sling) {
+        const sb = this.slingBall(sling);
+        if (sb) {
+          this.rollBall = null;
+          sling.pulling = true;
+          sling.pullDX = 0;
+          sling.pullDY = 0;
+          sling.grabX = sb.x - mx;
+          sling.grabY = sb.y - my;
+          return;
+        }
+      }
+      // 1c) dragging the slingshot frame itself: it can be moved to any spot on the screen
+      const slingBody = this.slingshotFrameAt(mx, my);
+      if (slingBody) {
+        this.rollBall = null;
+        slingBody.tilt = 0;
+        slingBody.tiltV = 0;
+        slingBody.dragging = true;
+        slingBody.grabXFrame = mx - slingBody.x;
+        slingBody.grabYFrame = my - slingBody.y;
+        return;
+      }
+      // 2) the leafless tree: click a branch to pluck it; the trunk can only be uprooted after every branch is gone
+      const treePart = this.bareTreeHit(mx, my);
+      if (treePart) {
+        this.rollBall = null;
+        if ("branch" in treePart) {
+          this.pluckBareBranch(treePart.branch);
+        } else if (this.bareTree.branches.some((b) => !b.plucked)) {
+          // still has branches: trunk refuses to budge, wobble for feedback
+          this.bareTree.shake = 1;
+        } else {
+          this.uprootBareTree();
+        }
+        return;
+      }
+      // 3) take a fresh item from the bottom-right supplies (this consumes one from the pile)
       const supply = this.supplyAt(mx, my);
       if (supply) {
         this.rollBall = null;
@@ -1736,7 +3217,7 @@ export class World {
         this.heldSeed = SUPPLY_SEED[supply];
         return;
       }
-      // 3) pick up a loose item lying somewhere on the snow (or falling through the air)
+      // 4) pick up a loose item lying somewhere on the snow (or falling through the air)
       const li = this.looseAt(mx, my);
       if (li >= 0) {
         const l = this.loose.splice(li, 1)[0];
@@ -1762,6 +3243,19 @@ export class World {
         this.dragVX = 0;
         this.dragVY = 0;
         this.samples = [{ t: this.time, x: mx, y: my }];
+        return;
+      }
+      // 5) a Christmas tree can be grabbed anywhere on its canopy / trunk and moved around
+      const treeIdx = this.treeHitIndex(mx, my);
+      if (treeIdx >= 0) {
+        this.rollBall = null;
+        const t = this.christmasTrees[treeIdx];
+        t.tilt = 0;
+        t.tiltV = 0;
+        t.dragging = true;
+        t.grabX = mx - t.x;
+        t.grabY = my - t.y;
+        return;
       }
     }
 
@@ -1772,6 +3266,11 @@ export class World {
       this.samples.push({ t: this.time, x: mx, y: my });
       if (hb.alive) {
         hb.held = false;
+        // dropped over an empty slingshot: seat it on the pouch instead of throwing it
+        if (released && this.tryLoadSlingshot(hb, mx, my)) {
+          this.samples = [];
+          return;
+        }
         // release velocity comes from how fast the CURSOR was flicked over the last ~90 ms
         // (distance / time), scaled down for heavier snowballs — no more wild launches from a
         // tiny twitch, and a big ball no longer flies off while sliding slowly sideways
@@ -1826,7 +3325,7 @@ export class World {
       this.dragVX += ((hb.x - px) / dt - this.dragVX) * kk;
       this.dragVY += ((hb.y - py) / dt - this.dragVY) * kk;
     }
-    this.tryMerge(hb);
+    // 雪球合并已关闭：拖着一颗球经过另一颗球时不再吸收合并，松手后按碰撞 / 堆叠规则处理。
   }
 
   /** Cursor flick velocity (px/s) averaged over the last `throwWindowMs`, in logical pixels. */
@@ -1971,7 +3470,7 @@ export class World {
    * While rolling the ball eats the snow it passes over, so the pile visibly shrinks behind it.
    */
   private stepRoll(dt: number, mx: number, my: number, rollHeld: boolean): void {
-    if (!rollHeld || this.heldBall || this.heldProp) {
+    if (!rollHeld || this.heldBall || this.heldProp || this.draggingTree || this.slingDragging) {
       if (this.rollBall) this.releaseRoll();
       return;
     }
@@ -2030,6 +3529,7 @@ export class World {
 
       // push other loose balls out of the way (stacked snowmen stay put)
       const vx = step / Math.max(dt, 0.001);
+      this.collideBallWithProps(b, vx, 0);
       for (const o of this.balls) {
         if (o === b || !o.alive || o.held || o.stuckTo || o.children.length > 0) continue;
         const ddx = o.x - b.x;
@@ -2066,8 +3566,15 @@ export class World {
       // stuck balls simply ride on the ball underneath (placed by syncStacks) — only free balls
       // and stack roots (bottom balls) have their own physics
       if (!b.alive || b.held || b.stuckTo) continue;
+      if (this.isBallLoaded(b)) {
+        b.vx = 0;
+        b.vy = 0;
+        b.resting = false;
+        continue;
+      }
       b.resting = false;
 
+      const prevX = b.x;
       const prevY = b.y;
       b.vy += G * dt;
       b.vx *= Math.max(0, 1 - 0.12 * dt);
@@ -2090,9 +3597,12 @@ export class World {
       let hit: { y: number; pile: Pile } | null = null;
       for (const p of this.pilesOrder) {
         if (b.x < p.x0 || b.x > p.x0 + p.w) continue;
-        // the ball rests directly on the snow surface under its centre (no gap, no sinking)
+        // the ball rests directly on the snow surface under its centre (no gap, no sinking);
+        // compare against the surface under the PREVIOUS centre too, so rolling up/down a slope
+        // keeps contact instead of tunnelling into rising snow
         const sy = pileSurfaceY(p, clamp(b.x, p.x0 + 0.01, p.x0 + p.w - 0.01));
-        if (newBottom >= sy && prevBottom <= sy + 0.75) {
+        const syPrev = pileSurfaceY(p, clamp(prevX, p.x0 + 0.01, p.x0 + p.w - 0.01));
+        if (newBottom >= sy && prevBottom <= syPrev + 0.75) {
           if (!hit || sy < hit.y) hit = { y: sy, pile: p };
         }
       }
@@ -2115,9 +3625,25 @@ export class World {
         b.fallPeak = hit.y; // next drop is measured from this landing
         if (impact > 45) b.vy = -impact * 0.26;
         else b.vy = 0;
-        b.vx *= Math.max(0, 1 - 3.2 * dt); // rolling friction on snow
-        if (Math.abs(b.vx) < 3) b.vx = 0;
-        b.resting = b.vy === 0;
+        // local downhill slope of the snow surface under the ball: gravity pulls it down the hill
+        // (rolling sphere: horizontal part of g·sinθ, softened by the 5/7 moment of inertia factor)
+        const span = clamp(b.r * 0.35, 5, 14);
+        const xL = clamp(b.x - span, hit.pile.x0 + 0.01, hit.pile.x0 + hit.pile.w - 0.01);
+        const xR = clamp(b.x + span, hit.pile.x0 + 0.01, hit.pile.x0 + hit.pile.w - 0.01);
+        let slope = xR > xL ? (pileSurfaceY(hit.pile, xR) - pileSurfaceY(hit.pile, xL)) / (xR - xL) : 0;
+        slope = clamp(slope, -2.2, 2.2);
+        const onSlope = Math.abs(slope) > 0.045;
+        if (onSlope) {
+          const ax = G * 0.72 * slope / (1 + slope * slope);
+          // lighter rolling resistance on a slope so it actually picks up speed going down
+          b.vx *= Math.max(0, 1 - 0.95 * dt);
+          b.vx += ax * dt;
+          if (Math.abs(b.vx) < 0.4) b.vx = 0;
+        } else {
+          b.vx *= Math.max(0, 1 - 3.2 * dt); // rolling friction on flat snow
+          if (Math.abs(b.vx) < 3) b.vx = 0;
+        }
+        b.resting = b.vy === 0 && !onSlope;
       }
     }
 
@@ -2130,8 +3656,24 @@ export class World {
         const c = this.balls[j];
         if (!c.alive) continue;
         if (a.held || c.held) continue;
+        if (this.isBallLoaded(a) || this.isBallLoaded(c)) continue;
         this.collideBalls(a, c);
       }
+    }
+
+    // moving snowballs bump into every decoration (stuck-on or loose), not just other snowballs
+    for (const b of this.balls) {
+      if (!b.alive || this.isBallLoaded(b)) continue;
+      let vx = b.vx;
+      let vy = b.vy;
+      if (b.held) {
+        vx = this.dragVX;
+        vy = this.dragVY;
+      } else if (this.rollBall === b) {
+        continue; // rolling balls already bumped props while moving in stepRoll
+      }
+      if (Math.hypot(vx, vy) < 55) continue;
+      this.collideBallWithProps(b, vx, vy);
     }
 
     if (this.balls.some((b) => !b.alive)) this.balls = this.balls.filter((b) => b.alive);
@@ -2239,12 +3781,26 @@ export class World {
     if (this.W <= 0 || this.H <= 0) return;
     dt = clamp(dt, 0, 0.05);
     this.time += dt;
+    const wasSwinging = this.swingT > 0;
+    if (this.swingT > 0) this.swingT = Math.max(0, this.swingT - dt);
+    if (wasSwinging && this.swingT === 0 && this.heldProp === "twig" && Math.abs(this.heldSeed - TRUNK_TWIG_SEED) < 0.01) {
+      // the tip finishes where the swing carried it instead of snapping back to its old angle
+      this.heldRot = wrapAngle(this.swingStartRot + this.swingDir * TRUNK_SWING_SWEEP);
+    }
+    if (this.bareTree.shake > 0) this.bareTree.shake = Math.max(0, this.bareTree.shake - dt * 2.6);
     const t = this.time;
 
     // Snow lives on the desktop only: when the cursor is over a front window / popup, the overlay is
     // click-through AND the simulation must ignore the mouse there (no grabbing or rolling hidden balls).
     // An active drag / carried item / open popup panel keeps tracking the real cursor.
-    const busy = this.heldBall !== null || this.heldProp !== null || this.rollBall !== null || this.propMenu !== null;
+    const busy =
+      this.heldBall !== null ||
+      this.heldProp !== null ||
+      this.rollBall !== null ||
+      this.propMenu !== null ||
+      this.draggingTree ||
+      this.slingPulling ||
+      this.slingDragging;
     const cov = !busy && mx >= 0 && this.pointCovered(mx, my);
     const ix = cov ? -1 : mx;
     const iy = cov ? -1 : my;
@@ -2274,9 +3830,13 @@ export class World {
     }
 
     // right button just pressed (on the desktop, not over a window): on a decoration item it opens the
-    // tiny 「删除」 panel instead of rolling snow
+    // tiny 「删除」 panel instead of rolling snow; with the uprooted trunk in hand it swings like a bat
     if (rdown && !this.prevRdown && !cov) {
-      if (this.propMenu) {
+      if (ix >= 0 && iy >= 0 && this.heldProp === "twig" && Math.abs(this.heldSeed - TRUNK_TWIG_SEED) < 0.01) {
+        if (this.swingT <= 0) this.swingTrunk(ix, iy);
+        this.suppressRoll = true;
+        this.rollBall = null;
+      } else if (this.propMenu) {
         this.propMenu = null;
         this.suppressRoll = true;
         this.rollBall = null;
@@ -2379,10 +3939,14 @@ export class World {
 
     // 4) interactions & physics
     this.stepDrag(dt, ix, iy, idown);
+    this.stepSlingshots();
     // both mouse buttons can roll snowballs: right always rolls, left rolls when not grabbing a ball or an item
-    const rollHeld = (irdown && !this.suppressRoll) || (idown && !this.heldBall && !this.heldProp && !this.propMenu);
+    const rollHeld =
+      (irdown && !this.suppressRoll && !this.draggingTree && !this.slingDragging) ||
+      (idown && !this.heldBall && !this.heldProp && !this.propMenu && !this.draggingTree && !this.slingPulling && !this.slingDragging);
     this.stepRoll(dt, ix, iy, rollHeld);
     this.stepLoose(dt);
+    this.stepHittables(dt);
     this.stepBalls(dt);
     this.syncStacks();
     this.refreshSnowmen();
