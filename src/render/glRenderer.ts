@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import type { World, Pile, ScreenRect } from "../core/world";
+import type { World, Pile, ScreenRect, Ball } from "../core/world";
 import { pileCorner } from "../core/world";
 import { MAX_OCCLUDERS } from "../core/config";
 import { getLightString } from "../core/lights";
@@ -290,6 +290,8 @@ void main() {
 class PileView {
   crest: THREE.Mesh;
   shadow: THREE.Mesh;
+  /** frame mark used to release views of windows that disappeared without allocating a Set every frame */
+  seen = 0;
   private cols = -1;
   private crestGeo!: THREE.BufferGeometry;
   private shadowGeo!: THREE.BufferGeometry;
@@ -297,6 +299,11 @@ class PileView {
   private shadowMat: THREE.ShaderMaterial;
   private occVec: THREE.Vector4[] = [];
   private occRad: number[] = [];
+  private lastX0 = NaN;
+  private lastTopY = NaN;
+  private lastW = NaN;
+  private lastRad = NaN;
+  private lastH: Float32Array | null = null;
   private occUniforms: {
     uOcc: { value: THREE.Vector4[] };
     uOccR: { value: number[] };
@@ -366,7 +373,8 @@ class PileView {
   }
 
   update(p: Pile, frontOccluders?: ScreenRect[]): void {
-    if (p.cols !== this.cols) this.rebuild(p.cols);
+    const colsChanged = p.cols !== this.cols;
+    if (colsChanged) this.rebuild(p.cols);
 
     // exact per-fragment clipping against every window/dialog/popup in front of this pile
     const occ = frontOccluders ?? p.frontOccluders ?? [];
@@ -377,6 +385,34 @@ class PileView {
       this.occRad[i] = r.rad ?? 0;
     }
     this.occUniforms.uOccN.value = n;
+
+    // The snow strip only moves when its height profile or the window rect changes. Skip rewriting and
+    // re-uploading the vertex buffers for settled / saturated piles (and whenever snowfall is paused).
+    let changed =
+      colsChanged ||
+      p.x0 !== this.lastX0 ||
+      p.topY !== this.lastTopY ||
+      p.w !== this.lastW ||
+      p.rad !== this.lastRad ||
+      !this.lastH ||
+      this.lastH.length !== p.cols;
+    if (!changed && this.lastH) {
+      const h = p.h;
+      for (let i = 0; i < p.cols; i++) {
+        if (Math.abs(h[i] - this.lastH[i]) > 0.002) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return;
+
+    if (!this.lastH || this.lastH.length !== p.cols) this.lastH = new Float32Array(p.cols);
+    this.lastH.set(p.h);
+    this.lastX0 = p.x0;
+    this.lastTopY = p.topY;
+    this.lastW = p.w;
+    this.lastRad = p.rad;
 
     const pc = this.crestGeo.getAttribute("position") as THREE.BufferAttribute;
     const tc = this.crestGeo.getAttribute("aT") as THREE.BufferAttribute;
@@ -453,13 +489,23 @@ export class GlRenderer {
   private ballGeo: THREE.InstancedBufferGeometry;
   private bulbGeo: THREE.InstancedBufferGeometry;
 
-  private tmpBalls: number[] = [];
+  private tmpBalls: Ball[] = [];
+  private frameMark = 0;
+
+  // attribute handles cached once (building these arrays every frame created avoidable garbage)
+  private flakeBackAttrs: THREE.InstancedBufferAttribute[] = [];
+  private flakeFrontAttrs: THREE.InstancedBufferAttribute[] = [];
+  private burstAttrs: THREE.InstancedBufferAttribute[] = [];
+  private ballAttrs: THREE.InstancedBufferAttribute[] = [];
+  private bulbAttrs: THREE.InstancedBufferAttribute[] = [];
 
   constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       alpha: true,
       antialias: true,
+      depth: false,
+      stencil: false,
       premultipliedAlpha: true,
       powerPreference: "high-performance",
     });
@@ -528,6 +574,29 @@ export class GlRenderer {
     bulbs.frustumCulled = false;
     bulbs.renderOrder = 7;
     this.scene.add(bulbs);
+
+    const attr5 = (g: THREE.InstancedBufferGeometry): THREE.InstancedBufferAttribute[] => [
+      instAttr(g, "iPos"),
+      instAttr(g, "iSize"),
+      instAttr(g, "iAlpha"),
+      instAttr(g, "iVel"),
+      instAttr(g, "iParam"),
+    ];
+    this.flakeBackAttrs = attr5(this.flakeGeoBack);
+    this.flakeFrontAttrs = attr5(this.flakeGeoFront);
+    this.burstAttrs = attr5(this.burstGeo);
+    this.ballAttrs = [instAttr(this.ballGeo, "iCenter"), instAttr(this.ballGeo, "iRadius"), instAttr(this.ballGeo, "iRoll"), instAttr(this.ballGeo, "iSeed")];
+    this.bulbAttrs = [instAttr(this.bulbGeo, "iCenter"), instAttr(this.bulbGeo, "iColor"), instAttr(this.bulbGeo, "iSize"), instAttr(this.bulbGeo, "iBright")];
+  }
+
+  /** Upload only the `count` active instances instead of the whole max-sized buffer every frame. */
+  private uploadInstances(attrs: THREE.InstancedBufferAttribute[], count: number): void {
+    if (count <= 0) return;
+    for (const a of attrs) {
+      a.clearUpdateRanges();
+      a.addUpdateRange(0, count * a.itemSize);
+      a.needsUpdate = true;
+    }
   }
 
   resize(W: number, H: number, dpr: number): void {
@@ -574,8 +643,8 @@ export class GlRenderer {
     this.ballMat.uniforms.uOccN.value = nOcc;
 
     // ---- flakes (back = far layer, front = mid + near)
-    const backAttrs = [instAttr(this.flakeGeoBack, "iPos"), instAttr(this.flakeGeoBack, "iSize"), instAttr(this.flakeGeoBack, "iAlpha"), instAttr(this.flakeGeoBack, "iVel"), instAttr(this.flakeGeoBack, "iParam")];
-    const frontAttrs = [instAttr(this.flakeGeoFront, "iPos"), instAttr(this.flakeGeoFront, "iSize"), instAttr(this.flakeGeoFront, "iAlpha"), instAttr(this.flakeGeoFront, "iVel"), instAttr(this.flakeGeoFront, "iParam")];
+    const backAttrs = this.flakeBackAttrs;
+    const frontAttrs = this.flakeFrontAttrs;
     let nb = 0;
     let nf = 0;
     for (const f of world.flakes) {
@@ -585,29 +654,28 @@ export class GlRenderer {
         this.writeFlake(frontAttrs, nf++, f.x, f.y, f.r * 1.12, f.alpha, f.vx, f.vyCur, f.bokeh, f.stretch);
       }
     }
-    for (const a of backAttrs) a.needsUpdate = true;
-    for (const a of frontAttrs) a.needsUpdate = true;
+    this.uploadInstances(backAttrs, nb);
+    this.uploadInstances(frontAttrs, nf);
     this.flakeGeoBack.instanceCount = nb;
     this.flakeGeoFront.instanceCount = nf;
 
     // ---- powder bursts
-    const burstAttrs = [instAttr(this.burstGeo, "iPos"), instAttr(this.burstGeo, "iSize"), instAttr(this.burstGeo, "iAlpha"), instAttr(this.burstGeo, "iVel"), instAttr(this.burstGeo, "iParam")];
+    const burstAttrs = this.burstAttrs;
     let nbu = 0;
     for (const b of world.bursts) {
       if (nbu >= MAX_BURSTS) break;
       const k = Math.max(0, Math.min(1, b.life / b.maxLife));
       this.writeFlake(burstAttrs, nbu++, b.x, b.y, b.r, b.alpha * (0.25 + 0.75 * k), b.vx, b.vy, 0.35, 0.0012);
     }
-    for (const a of burstAttrs) a.needsUpdate = true;
+    this.uploadInstances(burstAttrs, nbu);
     this.burstGeo.instanceCount = nbu;
 
     // ---- snow piles behind mid/near flakes; later windows drawn first (front-to-back in world)
     const order = world.pilesOrder;
     const total = order.length;
-    const alive = new Set<string>();
+    const mark = ++this.frameMark;
     for (let i = 0; i < total; i++) {
       const p = order[i];
-      alive.add(p.id);
       let v = this.pileViews.get(p.id);
       if (!v) {
         v = new PileView();
@@ -615,6 +683,7 @@ export class GlRenderer {
         this.scene.add(v.shadow);
         this.scene.add(v.crest);
       }
+      v.seen = mark;
       v.update(p, p.frontOccluders);
       // front-most pile drawn last (on top); keep z below 0.9 so piles always stay between
       // the far flake layer (1) and the mid/near flake layer (4)
@@ -622,8 +691,8 @@ export class GlRenderer {
       v.shadow.renderOrder = 2 + z;
       v.crest.renderOrder = 3 + z;
     }
-    for (const [id, v] of Array.from(this.pileViews.entries())) {
-      if (alive.has(id)) continue;
+    for (const [id, v] of this.pileViews) {
+      if (v.seen === mark) continue;
       this.scene.remove(v.shadow);
       this.scene.remove(v.crest);
       v.dispose();
@@ -631,11 +700,14 @@ export class GlRenderer {
     }
 
     // ---- snowballs
-    const ba = [instAttr(this.ballGeo, "iCenter"), instAttr(this.ballGeo, "iRadius"), instAttr(this.ballGeo, "iRoll"), instAttr(this.ballGeo, "iSeed")];
+    const ba = this.ballAttrs;
     let nball = 0;
     // lower balls first, higher balls last: in a snowman the upper ball is painted over the
     // lower one at the overlap seam, so the stack reads as one sticky snow figure
-    const ballList = world.balls.filter((b) => b.alive).sort((a, b) => b.y + b.r - (a.y + a.r));
+    const ballList = this.tmpBalls;
+    ballList.length = 0;
+    for (const b of world.balls) if (b.alive) ballList.push(b);
+    ballList.sort((a, b) => b.y + b.r - (a.y + a.r));
     for (const b of ballList) {
       if (nball >= MAX_BALLS) break;
       const c = ba[0].array as Float32Array;
@@ -646,11 +718,11 @@ export class GlRenderer {
       (ba[3].array as Float32Array)[nball] = b.seed;
       nball++;
     }
-    for (const a of ba) a.needsUpdate = true;
+    this.uploadInstances(ba, nball);
     this.ballGeo.instanceCount = nball;
 
     // ---- fairy light glow
-    const la = [instAttr(this.bulbGeo, "iCenter"), instAttr(this.bulbGeo, "iColor"), instAttr(this.bulbGeo, "iSize"), instAttr(this.bulbGeo, "iBright")];
+    const la = this.bulbAttrs;
     let nlb = 0;
     if (world.lightsOn) {
       for (const p of order) {
@@ -672,7 +744,7 @@ export class GlRenderer {
         }
       }
     }
-    for (const a of la) a.needsUpdate = true;
+    this.uploadInstances(la, nlb);
     this.bulbGeo.instanceCount = nlb;
 
     this.renderer.render(this.scene, this.camera);

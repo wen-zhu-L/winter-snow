@@ -1,9 +1,18 @@
-import type { World, Ball, PlacedProp, PropKind, LooseProp, SupplyItem, PropMenu, Slingshot } from "../core/world";
+import type { World, Ball, PlacedProp, PropKind, LooseProp, SupplyItem, PropMenu, Slingshot, BareTree } from "../core/world";
 import { PROP_SIZE, pileSurfaceY, SLING_ANCHOR_UP, SLING_BALL_LIFT, TRUNK_TWIG_SEED, TRUNK_TWIG_LEN } from "../core/world";
 import { getLightString, type LightString } from "../core/lights";
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+interface Sprite {
+  canvas: HTMLCanvasElement;
+  /** logical-unit bounds of the cached bitmap relative to its anchor origin */
+  x0: number;
+  y0: number;
+  w: number;
+  h: number;
 }
 
 /** 2D overlay drawn above the WebGL scene: snowman props, loose/falling props, supplies, held item, lights. */
@@ -12,6 +21,13 @@ export class FxRenderer {
   private dpr = 1;
   private W = 0;
   private H = 0;
+
+  // static artwork is rasterised once per size/dpr; every frame just blits it and paints the animated bits
+  private treeBaseSprite: Sprite | null = null;
+  private slingBaseSprite: Sprite | null = null;
+  private bareSprite: { key: string; sprite: Sprite } | null = null;
+  private coalSprites = new Map<string, Sprite>();
+  private glowSprites = new Map<string, HTMLCanvasElement>();
 
   constructor(private canvas: HTMLCanvasElement) {
     this.ctx = canvas.getContext("2d")!;
@@ -23,6 +39,58 @@ export class FxRenderer {
     this.dpr = dpr;
     this.canvas.width = Math.max(1, Math.round(W * dpr));
     this.canvas.height = Math.max(1, Math.round(H * dpr));
+    this.treeBaseSprite = null;
+    this.slingBaseSprite = null;
+    this.bareSprite = null;
+    this.coalSprites.clear();
+  }
+
+  /** Rasterise static vector art into a transparent offscreen sprite at device resolution. */
+  private makeSprite(x0: number, y0: number, w: number, h: number, paint: () => void): Sprite {
+    const sc = Math.max(1, this.dpr);
+    const pw = Math.max(1, Math.ceil(w * sc));
+    const ph = Math.max(1, Math.ceil(h * sc));
+    const cvs = document.createElement("canvas");
+    cvs.width = pw;
+    cvs.height = ph;
+    const c = cvs.getContext("2d")!;
+    c.setTransform(sc, 0, 0, sc, -x0 * sc, -y0 * sc);
+    const prev = this.ctx;
+    this.ctx = c;
+    try {
+      paint();
+    } finally {
+      this.ctx = prev;
+    }
+    return { canvas: cvs, x0, y0, w: pw / sc, h: ph / sc };
+  }
+
+  /** Draw a sprite whose artwork is authored around local origin (0, 0). */
+  private blitSprite(sp: Sprite, x: number, y: number, rot = 0, alpha = 1): void {
+    const ctx = this.ctx;
+    ctx.save();
+    if (x !== 0 || y !== 0) ctx.translate(x, y);
+    if (rot !== 0) ctx.rotate(rot);
+    if (alpha < 1) ctx.globalAlpha *= alpha;
+    ctx.drawImage(sp.canvas, sp.x0, sp.y0, sp.w, sp.h);
+    ctx.restore();
+  }
+
+  /** Cached radial-gradient sprite used for glowing lights (drawn scaled + alpha-modulated). */
+  private glowSprite(key: string, stops: [number, string][]): HTMLCanvasElement {
+    let cvs = this.glowSprites.get(key);
+    if (cvs) return cvs;
+    const size = 128;
+    cvs = document.createElement("canvas");
+    cvs.width = size;
+    cvs.height = size;
+    const c = cvs.getContext("2d")!;
+    const g = c.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    for (const [at, col] of stops) g.addColorStop(at, col);
+    c.fillStyle = g;
+    c.fillRect(0, 0, size, size);
+    this.glowSprites.set(key, cvs);
+    return cvs;
   }
 
   clear(): void {
@@ -111,87 +179,9 @@ export class FxRenderer {
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
 
-    // ---- handle with wood grain
-    const hg = ctx.createLinearGradient(x - 8, 0, x + 8, 0);
-    hg.addColorStop(0, "#3b2414");
-    hg.addColorStop(0.34, "#7b4c28");
-    hg.addColorStop(0.62, "#a46e3d");
-    hg.addColorStop(1, "#382112");
-    ctx.fillStyle = hg;
-    ctx.beginPath();
-    ctx.moveTo(x - 7.4, y + 1.2);
-    ctx.quadraticCurveTo(x - 6.6, y - 15, x - 5.4, y - 37);
-    ctx.lineTo(x + 5.4, y - 37);
-    ctx.quadraticCurveTo(x + 6.6, y - 15, x + 7.4, y + 1.2);
-    ctx.quadraticCurveTo(x, y + 3.4, x - 7.4, y + 1.2);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = "rgba(36,20,10,0.42)";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(x - 1.8, y - 34);
-    ctx.quadraticCurveTo(x - 1.2, y - 16, x - 2.2, y - 1);
-    ctx.moveTo(x + 2.4, y - 34);
-    ctx.quadraticCurveTo(x + 2.8, y - 18, x + 2.1, y - 0.5);
-    ctx.stroke();
-    ctx.strokeStyle = "rgba(224,182,128,0.4)";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(x - 4.4, y - 3);
-    ctx.quadraticCurveTo(x - 3.8, y - 20, x - 3.2, y - 34);
-    ctx.stroke();
-
-    // ---- fork arms
-    const arm = (side: number): void => {
-      const sx = x + side * 2.6;
-      const sy = y - 35;
-      const ex = x + side * 18.5;
-      const ey = y - 76;
-      ctx.strokeStyle = "#2d1b0e";
-      ctx.lineWidth = 10.6;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.quadraticCurveTo(x + side * 15.5, y - 47, ex, ey);
-      ctx.stroke();
-      const wg = ctx.createLinearGradient(x - 20, y - 76, x + 20, y - 36);
-      wg.addColorStop(0, "#9a6538");
-      wg.addColorStop(0.5, "#7a4a27");
-      wg.addColorStop(1, "#5a361b");
-      ctx.strokeStyle = wg;
-      ctx.lineWidth = 7.4;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.quadraticCurveTo(x + side * 15.5, y - 47, ex, ey);
-      ctx.stroke();
-      ctx.strokeStyle = "rgba(232,190,136,0.42)";
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.moveTo(sx + side * 0.6, sy - 1.6);
-      ctx.quadraticCurveTo(x + side * 14.6, y - 47.5, ex - 0.4, ey + 2);
-      ctx.stroke();
-    };
-    arm(-1);
-    arm(1);
-
-    // rope bindings at the fork junction + grip wraps on the handle
-    ctx.strokeStyle = "#c9a676";
-    ctx.lineWidth = 2.5;
-    for (let i = 0; i < 3; i++) {
-      const yy = y - 31.5 - i * 3.4;
-      ctx.beginPath();
-      ctx.moveTo(x - 6.4, yy + 0.8);
-      ctx.quadraticCurveTo(x, yy - 1.6, x + 6.4, yy + 0.8);
-      ctx.stroke();
-    }
-    ctx.strokeStyle = "rgba(210,170,116,0.78)";
-    ctx.lineWidth = 2;
-    for (let i = 0; i < 3; i++) {
-      const yy = y - 8 - i * 4;
-      ctx.beginPath();
-      ctx.moveTo(x - 6.2, yy + 0.8);
-      ctx.lineTo(x + 6.2, yy - 0.8);
-      ctx.stroke();
-    }
+    // wooden frame is static artwork: blit its cached sprite, then draw the moving bands/pouch
+    const frame = this.slingBase();
+    ctx.drawImage(frame.canvas, x + frame.x0, y + frame.y0, frame.w, frame.h);
 
     const tipL = { x: x - 18.5, y: y - 73.5 };
     const tipR = { x: x + 18.5, y: y - 73.5 };
@@ -296,10 +286,105 @@ export class FxRenderer {
     ctx.restore();
   }
 
+  private slingBase(): Sprite {
+    if (!this.slingBaseSprite) {
+      this.slingBaseSprite = this.makeSprite(-34, -84, 68, 92, () => this.paintSlingBase());
+    }
+    return this.slingBaseSprite;
+  }
+
+  private paintSlingBase(): void {
+    const ctx = this.ctx;
+    const x = 0;
+    const y = 0;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    // handle with wood grain
+    const hg = ctx.createLinearGradient(x - 8, 0, x + 8, 0);
+    hg.addColorStop(0, "#3b2414");
+    hg.addColorStop(0.34, "#7b4c28");
+    hg.addColorStop(0.62, "#a46e3d");
+    hg.addColorStop(1, "#382112");
+    ctx.fillStyle = hg;
+    ctx.beginPath();
+    ctx.moveTo(x - 7.4, y + 1.2);
+    ctx.quadraticCurveTo(x - 6.6, y - 15, x - 5.4, y - 37);
+    ctx.lineTo(x + 5.4, y - 37);
+    ctx.quadraticCurveTo(x + 6.6, y - 15, x + 7.4, y + 1.2);
+    ctx.quadraticCurveTo(x, y + 3.4, x - 7.4, y + 1.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = "rgba(36,20,10,0.42)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x - 1.8, y - 34);
+    ctx.quadraticCurveTo(x - 1.2, y - 16, x - 2.2, y - 1);
+    ctx.moveTo(x + 2.4, y - 34);
+    ctx.quadraticCurveTo(x + 2.8, y - 18, x + 2.1, y - 0.5);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(224,182,128,0.4)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x - 4.4, y - 3);
+    ctx.quadraticCurveTo(x - 3.8, y - 20, x - 3.2, y - 34);
+    ctx.stroke();
+
+    // fork arms
+    const arm = (side: number): void => {
+      const sx = x + side * 2.6;
+      const sy = y - 35;
+      const ex = x + side * 18.5;
+      const ey = y - 76;
+      ctx.strokeStyle = "#2d1b0e";
+      ctx.lineWidth = 10.6;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.quadraticCurveTo(x + side * 15.5, y - 47, ex, ey);
+      ctx.stroke();
+      const wg = ctx.createLinearGradient(x - 20, y - 76, x + 20, y - 36);
+      wg.addColorStop(0, "#9a6538");
+      wg.addColorStop(0.5, "#7a4a27");
+      wg.addColorStop(1, "#5a361b");
+      ctx.strokeStyle = wg;
+      ctx.lineWidth = 7.4;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.quadraticCurveTo(x + side * 15.5, y - 47, ex, ey);
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(232,190,136,0.42)";
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(sx + side * 0.6, sy - 1.6);
+      ctx.quadraticCurveTo(x + side * 14.6, y - 47.5, ex - 0.4, ey + 2);
+      ctx.stroke();
+    };
+    arm(-1);
+    arm(1);
+
+    // rope bindings at the fork junction + grip wraps on the handle
+    ctx.strokeStyle = "#c9a676";
+    ctx.lineWidth = 2.5;
+    for (let i = 0; i < 3; i++) {
+      const yy = y - 31.5 - i * 3.4;
+      ctx.beginPath();
+      ctx.moveTo(x - 6.4, yy + 0.8);
+      ctx.quadraticCurveTo(x, yy - 1.6, x + 6.4, yy + 0.8);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = "rgba(210,170,116,0.78)";
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 3; i++) {
+      const yy = y - 8 - i * 4;
+      ctx.beginPath();
+      ctx.moveTo(x - 6.2, yy + 0.8);
+      ctx.lineTo(x + 6.2, yy - 0.8);
+      ctx.stroke();
+    }
+  }
+
   /** Rich fir tree: layered frosted boughs, glossy baubles, twinkling fairy-light garlands and a radiant star. */
   private drawChristmasTree(world: World, x: number, y: number, tilt = 0): void {
     const ctx = this.ctx;
-    const t = world.time;
     ctx.save();
     if (Math.abs(tilt) > 0.0005) {
       // knocked tree leans/falls around its base point
@@ -308,6 +393,25 @@ export class FxRenderer {
       x = 0;
       y = 0;
     }
+    // The detailed tree body (boughs, snow, baubles, wires) never changes: render it once into a
+    // cached sprite, then only paint the animated bulbs / sparkles / star on top every frame.
+    const sp = this.treeBase();
+    ctx.drawImage(sp.canvas, x + sp.x0, y + sp.y0, sp.w, sp.h);
+    this.drawChristmasTreeLights(world.time, x, y);
+    ctx.restore();
+  }
+
+  private treeBase(): Sprite {
+    if (!this.treeBaseSprite) {
+      this.treeBaseSprite = this.makeSprite(-100, -216, 200, 224, () => this.paintChristmasTreeBase());
+    }
+    return this.treeBaseSprite;
+  }
+
+  private paintChristmasTreeBase(): void {
+    const ctx = this.ctx;
+    const x = 0;
+    const y = 0;
 
     // soft aura behind the tree
     const halo = ctx.createRadialGradient(x, y - 105, 8, x, y - 105, 96);
@@ -509,7 +613,26 @@ export class FxRenderer {
       ctx.fill();
     }
 
-    // spiral fairy-light garlands with glowing bulbs
+    // spiral fairy-light wires (the glowing bulbs themselves are painted every frame on top)
+    const swags: { y0: number; w: number; sag: number; n: number }[] = [
+      { y0: y - 36, w: 42, sag: 13, n: 7 },
+      { y0: y - 70, w: 34, sag: 11, n: 6 },
+      { y0: y - 102, w: 26, sag: 9, n: 5 },
+      { y0: y - 134, w: 17, sag: 6, n: 4 },
+    ];
+    ctx.strokeStyle = "rgba(26,52,36,0.6)";
+    ctx.lineWidth = 1.1;
+    for (const sw of swags) {
+      ctx.beginPath();
+      ctx.moveTo(x - sw.w, sw.y0);
+      ctx.quadraticCurveTo(x, sw.y0 + sw.sag * 2, x + sw.w, sw.y0);
+      ctx.stroke();
+    }
+  }
+
+  /** Animated part of the Christmas tree: twinkling garland bulbs, branch sparkles and the radiant star. */
+  private drawChristmasTreeLights(t: number, x: number, y: number): void {
+    const ctx = this.ctx;
     const swags: { y0: number; w: number; sag: number; n: number }[] = [
       { y0: y - 36, w: 42, sag: 13, n: 7 },
       { y0: y - 70, w: 34, sag: 11, n: 6 },
@@ -526,12 +649,6 @@ export class FxRenderer {
     ];
     let bulbIdx = 0;
     for (const sw of swags) {
-      ctx.strokeStyle = "rgba(26,52,36,0.6)";
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.moveTo(x - sw.w, sw.y0);
-      ctx.quadraticCurveTo(x, sw.y0 + sw.sag * 2, x + sw.w, sw.y0);
-      ctx.stroke();
       for (let i = 0; i < sw.n; i++) {
         const u = (i + 0.5) / sw.n;
         const mu = 1 - u;
@@ -541,17 +658,12 @@ export class FxRenderer {
         const phase = bulbIdx * 1.7;
         bulbIdx++;
         const tw = 0.62 + 0.38 * Math.sin(t * 3.1 + phase);
-        // warm glow
+        // warm glow (cached radial sprite instead of building a gradient every frame)
         ctx.save();
         ctx.globalCompositeOperation = "lighter";
-        const gr = ctx.createRadialGradient(bx, byy, 0, bx, byy, 12 + 4 * tw);
-        gr.addColorStop(0, `rgba(${cr},${cg},${cb},${0.72 * tw})`);
-        gr.addColorStop(0.42, `rgba(${cr},${cg},${cb},${0.26 * tw})`);
-        gr.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
-        ctx.fillStyle = gr;
-        ctx.beginPath();
-        ctx.arc(bx, byy, 12 + 4 * tw, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.globalAlpha = tw;
+        const R = 12 + 4 * tw;
+        ctx.drawImage(this.glowSprite(`t${cr},${cg},${cb}`, [[0, `rgba(${cr},${cg},${cb},0.72)`], [0.42, `rgba(${cr},${cg},${cb},0.26)`], [1, `rgba(${cr},${cg},${cb},0)`]]), bx - R, byy - R, R * 2, R * 2);
         ctx.restore();
         // bulb body
         const lr = Math.min(255, cr + 45);
@@ -600,15 +712,16 @@ export class FxRenderer {
     const pulse = 0.72 + 0.28 * Math.sin(t * 2.4);
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
-    const glow = ctx.createRadialGradient(sx, sy, 0, sx, sy, 30);
-    glow.addColorStop(0, `rgba(255,242,160,${0.85 * pulse})`);
-    glow.addColorStop(0.4, `rgba(255,220,105,${0.34 * pulse})`);
-    glow.addColorStop(1, "rgba(255,215,90,0)");
-    ctx.fillStyle = glow;
-    ctx.beginPath();
-    ctx.arc(sx, sy, 30, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.globalAlpha = pulse;
+    ctx.drawImage(
+      this.glowSprite("star", [[0, "rgba(255,242,160,0.85)"], [0.4, "rgba(255,220,105,0.34)"], [1, "rgba(255,215,90,0)"]]),
+      sx - 30,
+      sy - 30,
+      60,
+      60,
+    );
     // rotating light rays
+    ctx.globalAlpha = 1;
     ctx.translate(sx, sy);
     ctx.rotate(Math.sin(t * 0.6) * 0.1);
     ctx.fillStyle = `rgba(255,246,190,${0.42 * pulse})`;
@@ -651,8 +764,6 @@ export class FxRenderer {
     ctx.beginPath();
     ctx.arc(sx - 2.2, sy - 2.8, 1.9, 0, Math.PI * 2);
     ctx.fill();
-
-    ctx.restore();
   }
 
   /** Erase FX pixels that fall inside front windows / popups (snow lives on the desktop only). */
@@ -827,10 +938,22 @@ export class FxRenderer {
   }
 
   private coalLump(x: number, y: number, s: number, seed: number, rot = 0): void {
+    const key = `${seed.toFixed(3)}|${s.toFixed(2)}`;
+    let sp = this.coalSprites.get(key);
+    if (!sp) {
+      if (this.coalSprites.size >= 96) {
+        const oldest = this.coalSprites.keys().next().value;
+        if (oldest !== undefined) this.coalSprites.delete(oldest);
+      }
+      const half = s * 1.35;
+      sp = this.makeSprite(-half, -half, half * 2, half * 2, () => this.paintCoalLump(s, seed));
+      this.coalSprites.set(key, sp);
+    }
+    this.blitSprite(sp, x, y, Math.sin(seed * 1.7) * 0.55 + rot);
+  }
+
+  private paintCoalLump(s: number, seed: number): void {
     const ctx = this.ctx;
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(Math.sin(seed * 1.7) * 0.55 + rot);
     ctx.beginPath();
     const n = 7;
     for (let k = 0; k < n; k++) {
@@ -853,7 +976,6 @@ export class FxRenderer {
     ctx.beginPath();
     ctx.ellipse(-s * 0.28, -s * 0.3, s * 0.34, s * 0.2, -0.5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.restore();
   }
 
   /**
@@ -1322,12 +1444,24 @@ export class FxRenderer {
 
   /** Leafless tree in the twig supply slot: textured trunk with roots and varied branches (plucked stubs remain). */
   private drawBareTree(world: World, x: number, baseY: number): void {
-    const ctx = this.ctx;
     const tree = world.bareTree;
-    ctx.save();
+    const key = tree.branches.map((b) => (b.plucked ? "1" : "0")).join("");
+    if (!this.bareSprite || this.bareSprite.key !== key) {
+      const sprite = this.makeSprite(-64, -140, 128, 148, () => this.paintBareTree(tree));
+      this.bareSprite = { key, sprite };
+    }
+    const ctx = this.ctx;
     const sway = tree.shake > 0 ? Math.sin(tree.shake * 46) * tree.shake * 0.085 : 0;
+    const sp = this.bareSprite.sprite;
+    ctx.save();
     ctx.translate(x, baseY);
-    ctx.rotate(sway);
+    if (sway !== 0) ctx.rotate(sway);
+    ctx.drawImage(sp.canvas, sp.x0, sp.y0, sp.w, sp.h);
+    ctx.restore();
+  }
+
+  private paintBareTree(tree: BareTree): void {
+    const ctx = this.ctx;
 
     // flared roots gripping the ground
     const rg = ctx.createLinearGradient(-14, 0, 14, 0);
@@ -1414,7 +1548,6 @@ export class FxRenderer {
         this.twigAt(b.ox, b.sy, b.dx, b.dy, b.len, b.seed);
       }
     }
-    ctx.restore();
   }
 
   /** Carrot still planted in the ground: a fan of green leaves and just a sliver of orange crown. */
@@ -1574,6 +1707,7 @@ export class FxRenderer {
     ctx.restore();
 
     // crisp bulb cores on top of the additive glow coming from WebGL
+    ctx.save();
     for (const b of ls.bulbs) {
       if (b.bright <= 0.01) continue;
       const k = b.bright;
@@ -1581,14 +1715,15 @@ export class FxRenderer {
       const cr = Math.round(b.r * 255);
       const cg = Math.round(b.g * 255);
       const cb = Math.round(b.b * 255);
-      const g = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, R);
-      g.addColorStop(0, `rgba(255,255,255,${0.95 * k})`);
-      g.addColorStop(0.35, `rgba(${cr},${cg},${cb},${0.92 * k})`);
-      g.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(b.x, b.y, R, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = k;
+      ctx.drawImage(
+        this.glowSprite(`l${cr},${cg},${cb}`, [[0, "rgba(255,255,255,0.95)"], [0.35, `rgba(${cr},${cg},${cb},0.92)`], [1, `rgba(${cr},${cg},${cb},0)`]]),
+        b.x - R,
+        b.y - R,
+        R * 2,
+        R * 2,
+      );
     }
+    ctx.restore();
   }
 }

@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api } from "./api";
+import { api, type CursorState } from "./api";
 import { World } from "./core/world";
 import type { Amount } from "./core/config";
 import { GlRenderer } from "./render/glRenderer";
@@ -87,16 +87,48 @@ function setCatching(on: boolean): void {
 window.addEventListener("contextmenu", (e) => e.preventDefault());
 
 // ---------------------------------------------------------------- main loop
+const FRAME_MS_HIGH = 1000 / 60;
+const FRAME_MS_LOW = 1000 / 30;
 let last = performance.now();
+let lastPaintTs = 0;
+/** while the user is dragging / a ball is flying / something is wobbling we render at full 60fps;
+ *  otherwise quiet snowfall renders at 30fps (half the GPU & CPU work, visually identical crispness) */
+let busyUntil = 0;
+
+function sceneBusy(cur: CursorState): boolean {
+  if (cur.down || cur.rdown || cur.plus || cur.minus || (cur.wheel ?? 0) !== 0) return true;
+  if (world.holding || world.rolling || world.draggingTree || world.slingPulling || world.slingDragging) return true;
+  if (world.swingArc !== null) return true;
+  if (world.bursts.length > 0 || world.bareTree.shake > 0) return true;
+  for (const b of world.balls) {
+    if (b.alive && (Math.abs(b.vx) > 6 || Math.abs(b.vy) > 6)) return true;
+  }
+  for (const l of world.loose) {
+    if (!l.resting) return true;
+  }
+  for (const k of world.coalHeap) {
+    if (Math.abs(k.vx) > 4 || Math.abs(k.vy) > 4) return true;
+  }
+  for (const t of world.christmasTrees) {
+    if (Math.abs(t.tiltV) > 0.02) return true;
+  }
+  for (const s of world.slingshots) {
+    if (Math.abs(s.tiltV) > 0.02) return true;
+  }
+  return false;
+}
 
 async function frame(): Promise<void> {
   try {
     const cur = await api.cursor();
 
-    pollAcc++;
-    if (pollAcc >= 2) {
+    const pollAccNow = pollAcc + 1;
+    const pollEvery = performance.now() < busyUntil ? 2 : 3;
+    if (pollAccNow >= pollEvery) {
       pollAcc = 0;
       pollWindows();
+    } else {
+      pollAcc = pollAccNow;
     }
 
     const now = performance.now();
@@ -136,6 +168,7 @@ async function frame(): Promise<void> {
     // NOTE: "暂停下雪" only stops the snow in the air (world.snowing = false);
     // snow piles, snowballs and fairy lights keep being updated and drawn.
     world.update(dt, cur.x, cur.y, cur.down, !!cur.rdown, !!cur.plus, !!cur.minus, cur.wheel ?? 0);
+    if (sceneBusy(cur)) busyUntil = now + 280;
     gl.draw(world);
     fx.draw(world);
 
@@ -153,7 +186,14 @@ async function frame(): Promise<void> {
 }
 
 function scheduleFrame(): void {
-  requestAnimationFrame(() => {
+  requestAnimationFrame((ts) => {
+    const minInterval = ts < busyUntil ? FRAME_MS_HIGH : FRAME_MS_LOW;
+    // drop the extra display-refresh ticks instead of running IPC + physics + WebGL + Canvas2D on them
+    if (lastPaintTs !== 0 && ts - lastPaintTs < minInterval - 2.5) {
+      scheduleFrame();
+      return;
+    }
+    lastPaintTs = ts;
     frame().finally(scheduleFrame);
   });
 }
