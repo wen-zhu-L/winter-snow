@@ -1,6 +1,6 @@
 {
   "name": "winter-snow-pet",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Shader-based snow desktop pet (Tauri v2 + Rust native input hooks + Three.js WebGL)",

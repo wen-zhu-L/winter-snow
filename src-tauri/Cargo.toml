@@ -1,6 +1,6 @@
 [package]
 name = "winter-snow-pet"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shader-based snow desktop pet (Tauri v2 + Rust native hooks + Three.js WebGL)"
 authors = ["WinterSnow"]
 edition = "2021"
